@@ -549,3 +549,16 @@ fn test_long_line_window_edge_does_not_report_truncated_token() {
         assert_eq!(secrets, vec![ghp.as_str()], "pad {pad}");
     }
 }
+
+#[test]
+fn test_bip39_seed_phrase_one_word_per_line() {
+    let dir = TempDir::new().unwrap();
+    let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    fs::write(dir.path().join("seed.txt"), words.replace(' ', "\n")).unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "crypto-seed-phrase").collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].secret, "abandon **** about");
+    assert!(!hits[0].line_preview.contains("abandon abandon"), "{}", hits[0].line_preview);
+}

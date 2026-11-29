@@ -9,3 +9,4 @@ pub mod rules;
 pub mod scanner;
 pub mod tui;
 pub mod validators;
+pub mod wordlists;

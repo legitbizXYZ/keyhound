@@ -9,6 +9,7 @@ pub enum ValidatorKind {
     UsRouting,
     Email,
     Phone,
+    Bip39Mnemonic,
 }
 
 pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
@@ -19,6 +20,7 @@ pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
         ValidatorKind::UsRouting => validate_us_routing(candidate),
         ValidatorKind::Email => validate_email(candidate),
         ValidatorKind::Phone => validate_phone(candidate),
+        ValidatorKind::Bip39Mnemonic => validate_bip39(candidate),
     }
 }
 
@@ -245,6 +247,39 @@ pub fn validate_phone(raw: &str) -> bool {
     true
 }
 
+/// Verifies a BIP-39 mnemonic: 12/15/18/21/24 English wordlist words whose
+/// trailing checksum bits match the SHA-256 of the encoded entropy.
+pub fn validate_bip39(candidate: &str) -> bool {
+    use crate::wordlists::bip39_english::BIP39;
+    use sha2::{Digest, Sha256};
+
+    let words: Vec<&str> = candidate.split_ascii_whitespace().collect();
+    if !matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
+        return false;
+    }
+    let total_bits = words.len() * 11;
+    let cs_bits = total_bits / 33;
+    let ent_bits = total_bits - cs_bits;
+
+    // Pack the 11-bit indices MSB-first.
+    let mut bytes = vec![0u8; total_bits.div_ceil(8)];
+    for (i, w) in words.iter().enumerate() {
+        let Ok(idx) = BIP39.binary_search(w) else {
+            return false;
+        };
+        for b in 0..11 {
+            if (idx >> (10 - b)) & 1 == 1 {
+                let pos = i * 11 + b;
+                bytes[pos / 8] |= 0x80 >> (pos % 8);
+            }
+        }
+    }
+
+    let hash = Sha256::digest(&bytes[..ent_bits / 8]);
+    let mask = 0xFFu8 << (8 - cs_bits);
+    (bytes[ent_bits / 8] & mask) == (hash[0] & mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +331,20 @@ mod tests {
         assert!(validate_phone("+1 (415) 890-4321"));
         assert!(!validate_phone("555-0199-000"));
         assert!(!validate_phone("123-456-7890"));
+    }
+
+    #[test]
+    fn test_bip39() {
+        let twelve = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        assert!(validate_bip39(twelve));
+        let twenty_four = format!("{} art", ["abandon"; 23].join(" "));
+        assert!(validate_bip39(&twenty_four));
+        // Checksum break: last word swapped.
+        assert!(!validate_bip39(&twelve.replace("about", "above")));
+        // In-wordlist words, bad checksum.
+        assert!(!validate_bip39("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo"));
+        // Wrong word counts / unknown word.
+        assert!(!validate_bip39(&["abandon"; 11].join(" ")));
+        assert!(!validate_bip39(&twelve.replace("about", "abouts")));
     }
 }

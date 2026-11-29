@@ -5,7 +5,7 @@ use crate::filter::{
     decode_text, has_inline_ignore, is_default_skipped_path, is_likely_placeholder, Allowlist,
 };
 use crate::model::{
-    compute_finding_fingerprint, make_line_preview, redact_sensitive, Baseline, CommitInfo,
+    compute_finding_fingerprint, make_line_preview, redact_seed_phrase, redact_sensitive, Baseline, CommitInfo,
     Finding, ScanReport, ScanStats, Severity,
 };
 use crate::rules::{RuleEngine, ScanMode};
@@ -135,6 +135,7 @@ fn collect_candidates<'a>(
             let secret = m.as_str();
 
             if spec.id != "private-key-pem"
+                && spec.id != "crypto-seed-phrase"
                 && is_likely_placeholder(placeholder_subject(&spec.id, secret))
             {
                 continue;
@@ -248,6 +249,8 @@ fn emit_findings<'t>(
             let spec = &engine.rules[c.rule_idx].spec;
             if spec.id == "private-key-pem" {
                 c.secret.to_string()
+            } else if spec.id == "crypto-seed-phrase" {
+                redact_seed_phrase(c.secret)
             } else {
                 redact_sensitive(c.secret, spec.category)
             }

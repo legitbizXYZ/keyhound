@@ -232,6 +232,15 @@ pub fn redact_secret(secret: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
+/// Redacts a seed phrase down to its first and last word.
+pub fn redact_seed_phrase(phrase: &str) -> String {
+    let mut words = phrase.split_ascii_whitespace();
+    match (words.next(), words.last()) {
+        (Some(first), Some(last)) => format!("{first} **** {last}"),
+        _ => "****".to_string(),
+    }
+}
+
 /// Redacts sensitive PII/financial data (cards, SSNs, IBANs) keeping only the last 4 characters.
 pub fn redact_sensitive(value: &str, category: RuleCategory) -> String {
     match category {
