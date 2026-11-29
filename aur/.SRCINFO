@@ -10,6 +10,6 @@ pkgbase = keyhound
 	depends = gcc-libs
 	depends = git
 	source = keyhound-0.1.0.tar.gz::https://github.com/legitbizxyz/keyhound/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = cc1b2bea293e6aa0420fe3b6b15512d3939bf37182359fa44bb73870549561a6
 
 pkgname = keyhound

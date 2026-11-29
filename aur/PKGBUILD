@@ -12,7 +12,7 @@ makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/legitbizxyz/$pkgname/archive/refs/tags/v$pkgver.tar.gz")
 # Option B (crates.io tarball, once published on crates.io):
 # source=("$pkgname-$pkgver.tar.gz::https://static.crates.io/crates/$pkgname/$pkgname-$pkgver.crate")
-sha256sums=('SKIP') # Replace with output of: updpkgsums (or sha256sum) before pushing to AUR
+sha256sums=('cc1b2bea293e6aa0420fe3b6b15512d3939bf37182359fa44bb73870549561a6')
 
 prepare() {
     cd "$pkgname-$pkgver"
