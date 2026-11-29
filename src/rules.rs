@@ -5,6 +5,18 @@ use regex::{Regex, RegexSet};
 use serde::Deserialize;
 use std::path::Path;
 
+/// How a rule's regex is applied to a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScanMode {
+    /// Matched against each line in isolation (the default; no match can span `\n`).
+    #[default]
+    PerLine,
+    /// Matched against the whole buffer with every run of ASCII whitespace
+    /// (newlines included) collapsed to a single space, so a match may span lines.
+    WholeBuffer,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuleSpec {
     pub id: String,
@@ -22,6 +34,8 @@ pub struct RuleSpec {
     pub min_char_classes: Option<u8>,
     /// Optional algorithmic validator (Luhn, SSN, IBAN, ABA routing, email, phone).
     pub validator: Option<ValidatorKind>,
+    /// Per-line (default) or whole-buffer matching.
+    pub scan_mode: ScanMode,
 }
 
 pub struct CompiledRule {
@@ -32,6 +46,8 @@ pub struct CompiledRule {
 pub struct RuleEngine {
     pub regex_set: RegexSet,
     pub rules: Vec<CompiledRule>,
+    /// True when at least one rule uses `ScanMode::WholeBuffer`.
+    pub has_whole_buffer: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +97,8 @@ pub struct CustomRuleToml {
     pub is_generic: bool,
     pub min_char_classes: Option<u8>,
     pub validator: Option<ValidatorKind>,
+    #[serde(default)]
+    pub scan_mode: ScanMode,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -135,7 +153,14 @@ impl RuleEngine {
             rules.push(CompiledRule { spec, regex });
         }
 
-        Ok(Self { regex_set, rules })
+        let has_whole_buffer = rules
+            .iter()
+            .any(|r| r.spec.scan_mode == ScanMode::WholeBuffer);
+        Ok(Self {
+            regex_set,
+            rules,
+            has_whole_buffer,
+        })
     }
 }
 
@@ -186,6 +211,7 @@ impl From<CustomRuleToml> for RuleSpec {
             is_generic: r.is_generic,
             min_char_classes: r.min_char_classes,
             validator: r.validator,
+            scan_mode: r.scan_mode,
         }
     }
 }
@@ -209,6 +235,29 @@ fn secret_rule(
         is_generic: false,
         min_char_classes,
         validator: None,
+        scan_mode: ScanMode::PerLine,
+    }
+}
+
+/// Like [`secret_rule`] but matched against the whole (whitespace-normalized) buffer.
+pub fn secret_rule_wb(
+    id: &str,
+    description: &str,
+    severity: Severity,
+    pattern: &str,
+    min_entropy: Option<f64>,
+    min_char_classes: Option<u8>,
+) -> RuleSpec {
+    RuleSpec {
+        scan_mode: ScanMode::WholeBuffer,
+        ..secret_rule(
+            id,
+            description,
+            severity,
+            pattern,
+            min_entropy,
+            min_char_classes,
+        )
     }
 }
 
@@ -448,6 +497,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
         is_generic: true,
         min_char_classes: Some(3),
         validator: None,
+        scan_mode: ScanMode::PerLine,
     });
 
     rules
@@ -468,6 +518,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::LuhnCard),
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "iban-account-number".into(),
@@ -480,6 +531,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::Iban),
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "us-bank-routing-number".into(),
@@ -492,6 +544,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::UsRouting),
+            scan_mode: ScanMode::PerLine,
         },
         // --- Personally Identifiable Information (PII) ---
         RuleSpec {
@@ -505,6 +558,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::UsSsn),
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "us-ssn-contextual".into(),
@@ -517,6 +571,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::UsSsn),
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "us-passport-number".into(),
@@ -529,6 +584,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: None,
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "date-of-birth".into(),
@@ -541,6 +597,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: None,
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "phone-number".into(),
@@ -553,6 +610,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::Phone),
+            scan_mode: ScanMode::PerLine,
         },
         RuleSpec {
             id: "email-address".into(),
@@ -565,6 +623,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             is_generic: false,
             min_char_classes: None,
             validator: Some(ValidatorKind::Email),
+            scan_mode: ScanMode::PerLine,
         },
     ]
 }

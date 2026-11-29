@@ -8,7 +8,7 @@ use crate::model::{
     compute_finding_fingerprint, make_line_preview, redact_sensitive, Baseline, CommitInfo,
     Finding, ScanReport, ScanStats, Severity,
 };
-use crate::rules::RuleEngine;
+use crate::rules::{RuleEngine, ScanMode};
 use crate::validators;
 use anyhow::Result;
 use ignore::{WalkBuilder, WalkState};
@@ -105,6 +105,7 @@ fn collect_candidates<'a>(
     more_after: bool,
     engine: &RuleEngine,
     cfg: &ScanConfig,
+    mode: ScanMode,
     out: &mut Vec<Candidate<'a>>,
 ) {
     let matched_indices = engine.regex_set.matches(segment);
@@ -115,7 +116,7 @@ fn collect_candidates<'a>(
         let compiled = &engine.rules[idx];
         let spec = &compiled.spec;
 
-        if spec.severity < cfg.min_severity {
+        if spec.severity < cfg.min_severity || spec.scan_mode != mode {
             continue;
         }
 
@@ -188,12 +189,12 @@ pub fn scan_line(
 
     let mut cands: Vec<Candidate> = Vec::new();
     if line.len() <= LINE_CHUNK_LEN {
-        collect_candidates(line, 0, false, engine, cfg, &mut cands);
+        collect_candidates(line, 0, false, engine, cfg, ScanMode::PerLine, &mut cands);
     } else {
         let mut start = 0;
         loop {
             let end = floor_char_boundary(line, start + LINE_CHUNK_LEN);
-            collect_candidates(&line[start..end], start, end < line.len(), engine, cfg, &mut cands);
+            collect_candidates(&line[start..end], start, end < line.len(), engine, cfg, ScanMode::PerLine, &mut cands);
             if end >= line.len() {
                 break;
             }
@@ -211,6 +212,22 @@ pub fn scan_line(
         return;
     }
 
+    emit_findings(cands, path_str, commit, engine, cfg, out, |c| {
+        Some((line_num, line[..c.start].chars().count() + 1, line))
+    });
+}
+
+/// Turns candidates into findings. `locate` maps a candidate to
+/// `(line number, column, line text used for the preview)`, or `None` to drop it.
+fn emit_findings<'t>(
+    mut cands: Vec<Candidate>,
+    path_str: &str,
+    commit: Option<&CommitInfo>,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    out: &mut Vec<Finding>,
+    locate: impl Fn(&Candidate) -> Option<(usize, usize, &'t str)>,
+) {
     // A generic heuristic match that overlaps a specific rule's match on the same
     // span is noise: keep only the specific one.
     let specific_spans: Vec<(usize, usize)> = cands
@@ -259,7 +276,9 @@ pub fn scan_line(
         if cfg.baseline.contains(&fingerprint) {
             continue;
         }
-        let column = line[..c.start].chars().count() + 1;
+        let Some((line_num, column, line)) = locate(c) else {
+            continue;
+        };
         let line_preview = make_line_preview(line, c.secret, &replacement_pairs);
         out.push(Finding {
             rule_id: spec.id.clone(),
@@ -302,7 +321,9 @@ pub fn scan_text(
     out: &mut Vec<Finding>,
 ) {
     let matched = engine.regex_set.matches(text);
-    if !matched.matched_any() {
+    // Whole-buffer rules are matched against the normalized text, so they cannot
+    // be rejected by the prefilter on the raw buffer.
+    if !matched.matched_any() && !engine.has_whole_buffer {
         return;
     }
 
@@ -324,7 +345,8 @@ pub fn scan_text(
 
     let mut candidate_lines: Vec<usize> = Vec::new();
     for idx in matched.iter() {
-        if engine.rules[idx].spec.severity < cfg.min_severity {
+        let spec = &engine.rules[idx].spec;
+        if spec.severity < cfg.min_severity || spec.scan_mode != ScanMode::PerLine {
             continue;
         }
         for m in engine.rules[idx].regex.find_iter(text) {
@@ -344,6 +366,97 @@ pub fn scan_text(
         let line = line.strip_suffix('\r').unwrap_or(line);
         scan_line(line, li + 1, path_str, None, engine, cfg, out);
     }
+
+    if engine.has_whole_buffer {
+        scan_whole_buffer(text, &line_starts, path_str, engine, cfg, out);
+    }
+}
+
+/// Runs the `ScanMode::WholeBuffer` rules over the whitespace-normalized buffer.
+///
+/// Findings are reported at the line/column of the match's first byte, mapped back
+/// into the original text. The preview is the original line the match starts on.
+fn scan_whole_buffer(
+    text: &str,
+    line_starts: &[usize],
+    path_str: &str,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    out: &mut Vec<Finding>,
+) {
+    let (norm, shifts) = normalize_with_map(text);
+    let mut cands: Vec<Candidate> = Vec::new();
+    collect_candidates(
+        &norm,
+        0,
+        false,
+        engine,
+        cfg,
+        ScanMode::WholeBuffer,
+        &mut cands,
+    );
+    if cands.is_empty() {
+        return;
+    }
+    emit_findings(cands, path_str, None, engine, cfg, out, |c| {
+        let orig = c.start
+            + shifts
+                .partition_point(|&(p, _)| p <= c.start)
+                .checked_sub(1)
+                .map_or(0, |i| shifts[i].1);
+        let li = match line_starts.binary_search(&orig) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        };
+        let start = line_starts[li];
+        let end = line_starts.get(li + 1).map_or(text.len(), |&n| n - 1);
+        let line = &text[start..end.max(start)];
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if has_inline_ignore(line) {
+            return None;
+        }
+        Some((li + 1, text[start..orig].chars().count() + 1, line))
+    });
+}
+
+/// Collapses every run of ASCII whitespace (newlines included) to a single space
+/// in one linear pass.
+pub fn normalize_buffer(text: &str) -> String {
+    normalize_with_map(text).0
+}
+
+/// Like [`normalize_buffer`], also returning offset shifts: sorted
+/// `(normalized_offset, bytes_removed_so_far)` entries, one per collapsed run of
+/// two or more bytes. A normalized offset `o` maps back to the original offset
+/// `o + removed` of the last entry with `normalized_offset <= o` (0 if none).
+/// A match that starts on a collapsed space maps to the start of its whitespace
+/// run, which is the one approximation here.
+fn normalize_with_map(text: &str) -> (String, Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut shifts = Vec::new();
+    let mut removed = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let run_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push(b' ');
+            if i - run_start > 1 {
+                removed += i - run_start - 1;
+                shifts.push((out.len(), removed));
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    // Only ASCII bytes were replaced or dropped, so UTF-8 validity is preserved.
+    let norm = String::from_utf8(out).expect("normalization preserves UTF-8");
+    (norm, shifts)
 }
 
 /// Scans a single file on disk. Returns `(bytes_scanned, findings)` or `None` if skipped.
@@ -551,4 +664,77 @@ pub fn sort_and_dedup_findings(findings: &mut Vec<Finding>) {
             && a.fingerprint == b.fingerprint
             && a.commit.as_ref().map(|c| &c.sha) == b.commit.as_ref().map(|c| &c.sha)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RuleCategory;
+    use crate::rules::{RuleSpec, ScanMode};
+
+    fn engine_with(mode: ScanMode) -> RuleEngine {
+        let spec = RuleSpec {
+            id: "test-seed".into(),
+            category: RuleCategory::Secret,
+            description: "test".into(),
+            severity: Severity::High,
+            pattern: r"(SEED [a-z]+ [a-z]+ [a-z]+)".into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: None,
+            scan_mode: mode,
+        };
+        RuleEngine::build_with_options(
+            crate::rules::RuleBuildOptions {
+                include_secrets: false,
+                include_pii: false,
+                include_generic: false,
+            },
+            vec![spec],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_whole_buffer_rule_matches_across_newlines() {
+        let text = "first line\nSEED\nalpha\r\n  bravo\ncharlie\n";
+        let cfg = ScanConfig {
+            redact: false,
+            ..ScanConfig::default()
+        };
+        let mut out = Vec::new();
+        scan_text(
+            text,
+            "t.txt",
+            &engine_with(ScanMode::WholeBuffer),
+            &cfg,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].line, 2);
+        assert_eq!(out[0].column, 1);
+        assert_eq!(out[0].raw_secret, "SEED alpha bravo charlie");
+
+        let mut out = Vec::new();
+        scan_text(
+            text,
+            "t.txt",
+            &engine_with(ScanMode::PerLine),
+            &cfg,
+            &mut out,
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_whole_buffer_normalize_is_linear_on_large_input() {
+        let big = "word ".repeat(2_000_000);
+        let t = Instant::now();
+        let n = normalize_buffer(&big);
+        assert_eq!(n.len(), big.len());
+        assert!(t.elapsed().as_secs_f64() < 2.0);
+        assert_eq!(normalize_buffer("a \n\t b\r\n"), "a b ");
+    }
 }
