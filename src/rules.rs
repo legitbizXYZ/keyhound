@@ -261,11 +261,6 @@ pub fn secret_rule_wb(
     }
 }
 
-fn bip39_pattern() -> String {
-    let alt = crate::wordlists::bip39_english::BIP39.join("|");
-    format!(r"\b((?:(?:{alt}) ){{11,23}}(?:{alt}))\b")
-}
-
 pub fn builtin_secret_rules() -> Vec<RuleSpec> {
     let mut rules = vec![
         // --- Cloud Providers ---
@@ -456,14 +451,15 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             Some(3),
         ),
         // --- Crypto wallets ---
-        // A run of 12-24 BIP-39 words; the checksum validator does the real filtering.
+        // Structural prefilter: a run of 12+ lowercase words. The scanner then slides
+        // 24..12-word windows over the run (wordlist + checksum) to find the real mnemonic.
         RuleSpec {
             validator: Some(ValidatorKind::Bip39Mnemonic),
             ..secret_rule_wb(
                 "crypto-seed-phrase",
                 "BIP-39 Crypto Wallet Seed Phrase",
                 Severity::Critical,
-                &bip39_pattern(),
+                r"\b([a-z]{3,8}(?: [a-z]{3,8}){11,})\b",
                 None,
                 None,
             )

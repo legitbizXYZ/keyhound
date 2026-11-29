@@ -562,3 +562,36 @@ fn test_bip39_seed_phrase_one_word_per_line() {
     assert_eq!(hits[0].secret, "abandon **** about");
     assert!(!hits[0].line_preview.contains("abandon abandon"), "{}", hits[0].line_preview);
 }
+
+const SEED12: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+#[test]
+fn test_bip39_heading_then_phrase_is_found_and_redacted_exactly() {
+    let dir = TempDir::new().unwrap();
+    let body = format!("my seed phrase\n{}\nthanks\n", SEED12.replace(' ', "\n"));
+    fs::write(dir.path().join("notes.txt"), body).unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "crypto-seed-phrase").collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].secret, "abandon **** about");
+    assert!(!hits[0].line_preview.contains("abandon abandon"), "{}", hits[0].line_preview);
+}
+
+#[test]
+fn test_bip39_embedded_in_long_run_redact_off() {
+    let dir = TempDir::new().unwrap();
+    let filler = "legal winner thank year wave sausage worth useful legal winner thank year wave";
+    let body = format!("{filler} {filler} {SEED12} {filler}\n");
+    fs::write(dir.path().join("long.txt"), body).unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let cfg = ScanConfig { redact: false, ..ScanConfig::default() };
+    let report = scan_path(dir.path(), &engine, &cfg).unwrap();
+    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "crypto-seed-phrase").collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    // Redact off: the secret is shown raw, but is a sub-span of the run (not the
+    // whole 39+ word run) that fully contains the real mnemonic.
+    assert!(hits[0].raw_secret.contains(SEED12), "{}", hits[0].raw_secret);
+    assert!(hits[0].raw_secret.split(' ').count() < 39);
+    assert_eq!(hits[0].secret, hits[0].raw_secret);
+}

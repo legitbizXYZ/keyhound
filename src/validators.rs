@@ -250,23 +250,36 @@ pub fn validate_phone(raw: &str) -> bool {
 /// Verifies a BIP-39 mnemonic: 12/15/18/21/24 English wordlist words whose
 /// trailing checksum bits match the SHA-256 of the encoded entropy.
 pub fn validate_bip39(candidate: &str) -> bool {
-    use crate::wordlists::bip39_english::BIP39;
-    use sha2::{Digest, Sha256};
+    let mut idxs = Vec::with_capacity(24);
+    for w in candidate.split_ascii_whitespace() {
+        match bip39_index(w) {
+            Some(i) => idxs.push(i),
+            None => return false,
+        }
+    }
+    bip39_checksum_ok(&idxs)
+}
 
-    let words: Vec<&str> = candidate.split_ascii_whitespace().collect();
-    if !matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
+fn bip39_index(word: &str) -> Option<u16> {
+    crate::wordlists::bip39_english::BIP39
+        .binary_search(&word)
+        .ok()
+        .map(|i| i as u16)
+}
+
+/// `idxs` are 11-bit word indices; true when the length is valid and the checksum matches.
+fn bip39_checksum_ok(idxs: &[u16]) -> bool {
+    use sha2::{Digest, Sha256};
+    if !matches!(idxs.len(), 12 | 15 | 18 | 21 | 24) {
         return false;
     }
-    let total_bits = words.len() * 11;
+    let total_bits = idxs.len() * 11;
     let cs_bits = total_bits / 33;
     let ent_bits = total_bits - cs_bits;
 
     // Pack the 11-bit indices MSB-first.
     let mut bytes = vec![0u8; total_bits.div_ceil(8)];
-    for (i, w) in words.iter().enumerate() {
-        let Ok(idx) = BIP39.binary_search(w) else {
-            return false;
-        };
+    for (i, &idx) in idxs.iter().enumerate() {
         for b in 0..11 {
             if (idx >> (10 - b)) & 1 == 1 {
                 let pos = i * 11 + b;
@@ -278,6 +291,46 @@ pub fn validate_bip39(candidate: &str) -> bool {
     let hash = Sha256::digest(&bytes[..ent_bits / 8]);
     let mask = 0xFFu8 << (8 - cs_bits);
     (bytes[ent_bits / 8] & mask) == (hash[0] & mask)
+}
+
+/// Finds valid BIP-39 mnemonics inside a run of space-separated words, returning
+/// non-overlapping byte spans `(start, end)` into `run`, trying windows of
+/// 24, 21, 18, 15, then 12 words at each start.
+pub fn find_bip39(run: &str) -> Vec<(usize, usize)> {
+    let mut words: Vec<(usize, usize, Option<u16>)> = Vec::new();
+    let mut start = None;
+    for (i, c) in run.char_indices().chain(std::iter::once((run.len(), ' '))) {
+        if c.is_ascii_whitespace() {
+            if let Some(s) = start.take() {
+                words.push((s, i, bip39_index(&run[s..i])));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+
+    // Every valid window (longest per start). Checksums collide by chance (1 in
+    // 2^CS per window), so a stray in-wordlist word next to a real phrase can form
+    // a bogus overlapping window. Overlapping windows are merged into their union
+    // so the real mnemonic is always fully covered (and therefore fully redacted).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for i in 0..words.len() {
+        for len in [24usize, 21, 18, 15, 12] {
+            if i + len > words.len() {
+                continue;
+            }
+            let idxs: Option<Vec<u16>> = words[i..i + len].iter().map(|w| w.2).collect();
+            if idxs.is_some_and(|v| bip39_checksum_ok(&v)) {
+                let (s, e) = (words[i].0, words[i + len - 1].1);
+                match spans.last_mut() {
+                    Some(last) if s < last.1 => last.1 = last.1.max(e),
+                    _ => spans.push((s, e)),
+                }
+                break;
+            }
+        }
+    }
+    spans
 }
 
 #[cfg(test)]
@@ -346,5 +399,29 @@ mod tests {
         // Wrong word counts / unknown word.
         assert!(!validate_bip39(&["abandon"; 11].join(" ")));
         assert!(!validate_bip39(&twelve.replace("about", "abouts")));
+        // Trezor vectors (entropy 0x7f..): 15, 18 and 21 words.
+        let t12 = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let t15 = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage wise";
+        let t18 = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal will";
+        let t21 = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year viable";
+        for t in [t12, t15, t18, t21] {
+            assert!(validate_bip39(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn test_find_bip39_subspans() {
+        let t12 = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let run = format!("seed phrase {t12} extra words");
+        let spans = find_bip39(&run);
+        assert_eq!(spans.len(), 1);
+        // The span covers the real phrase (a chance-checksum window with the
+        // heading words may widen it, but never narrows it).
+        assert!(run[spans[0].0..spans[0].1].contains(t12));
+        // A 24-word mnemonic is covered whole.
+        let t24 = format!("{} art", ["abandon"; 23].join(" "));
+        let spans = find_bip39(&t24);
+        assert_eq!(spans, vec![(0, t24.len())]);
+        assert!(find_bip39("seed phrase and some other ordinary words here for a while ok").is_empty());
     }
 }

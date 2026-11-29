@@ -134,6 +134,25 @@ fn collect_candidates<'a>(
             }
             let secret = m.as_str();
 
+            // Seed phrases: the match is only a run of lowercase words; emit one
+            // candidate per valid mnemonic found inside it (exact sub-span).
+            if spec.validator == Some(validators::ValidatorKind::Bip39Mnemonic) {
+                for (s, e) in validators::find_bip39(secret) {
+                    let sub = &secret[s..e];
+                    if cfg.allowlist.is_secret_allowed(sub) {
+                        continue;
+                    }
+                    out.push(Candidate {
+                        rule_idx: idx,
+                        start: offset + m.start() + s,
+                        end: offset + m.start() + e,
+                        secret: sub,
+                        entropy: shannon_entropy(sub),
+                    });
+                }
+                continue;
+            }
+
             if spec.id != "private-key-pem"
                 && spec.id != "crypto-seed-phrase"
                 && is_likely_placeholder(placeholder_subject(&spec.id, secret))
