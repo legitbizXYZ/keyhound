@@ -372,6 +372,9 @@ pub fn scan_text(
     }
 }
 
+/// Bytes of normalized context kept on each side of a whole-buffer match in its preview.
+const PREVIEW_CONTEXT: usize = 60;
+
 /// Runs the `ScanMode::WholeBuffer` rules over the whitespace-normalized buffer.
 ///
 /// Findings are reported at the line/column of the match's first byte, mapped back
@@ -413,10 +416,19 @@ fn scan_whole_buffer(
         let line = &text[start..end.max(start)];
         let line = line.strip_suffix('\n').unwrap_or(line);
         let line = line.strip_suffix('\r').unwrap_or(line);
+        // The match's start line alone decides the inline-ignore for whole-buffer
+        // rules, even when the match spans further lines.
         if has_inline_ignore(line) {
             return None;
         }
-        Some((li + 1, text[start..orig].chars().count() + 1, line))
+        // Preview from the normalized text: `c.secret` is the normalized form, so
+        // redaction only works if the preview contains that exact form.
+        let from = floor_char_boundary(&norm, c.start.saturating_sub(PREVIEW_CONTEXT));
+        let mut to = (c.end + PREVIEW_CONTEXT).min(norm.len());
+        while !norm.is_char_boundary(to) {
+            to += 1;
+        }
+        Some((li + 1, text[start..orig].chars().count() + 1, &norm[from..to]))
     });
 }
 
@@ -717,6 +729,15 @@ mod tests {
         assert_eq!(out[0].column, 1);
         assert_eq!(out[0].raw_secret, "SEED alpha bravo charlie");
 
+        // Redaction must also hold in the preview.
+        let red = ScanConfig::default();
+        let mut out = Vec::new();
+        scan_text(text, "t.txt", &engine_with(ScanMode::WholeBuffer), &red, &mut out);
+        assert_eq!(out.len(), 1);
+        for w in ["alpha", "bravo", "charlie"] {
+            assert!(!out[0].line_preview.contains(w), "leak: {}", out[0].line_preview);
+        }
+
         let mut out = Vec::new();
         scan_text(
             text,
@@ -726,6 +747,15 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_whole_buffer_offset_map_after_whitespace_run() {
+        let cfg = ScanConfig { redact: false, ..ScanConfig::default() };
+        let mut out = Vec::new();
+        scan_text("x\n\n\nab SEED a b c", "t.txt", &engine_with(ScanMode::WholeBuffer), &cfg, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].line, out[0].column), (4, 4));
     }
 
     #[test]
