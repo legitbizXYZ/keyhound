@@ -1,0 +1,300 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ValidatorKind {
+    LuhnCard,
+    UsSsn,
+    Iban,
+    UsRouting,
+    Email,
+    Phone,
+}
+
+pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
+    match kind {
+        ValidatorKind::LuhnCard => validate_luhn_card(candidate),
+        ValidatorKind::UsSsn => validate_us_ssn(candidate),
+        ValidatorKind::Iban => validate_iban(candidate),
+        ValidatorKind::UsRouting => validate_us_routing(candidate),
+        ValidatorKind::Email => validate_email(candidate),
+        ValidatorKind::Phone => validate_phone(candidate),
+    }
+}
+
+/// Strips spaces and hyphens and verifies Luhn mod-10 checksum + known card network IIN/length.
+pub fn validate_luhn_card(raw: &str) -> bool {
+    let digits: Vec<u8> = raw
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| b - b'0')
+        .collect();
+
+    let len = digits.len();
+    if !(13..=19).contains(&len) {
+        return false;
+    }
+
+    // Reject all-identical digits (e.g. 0000000000000000)
+    if digits.iter().all(|&d| d == digits[0]) {
+        return false;
+    }
+
+    // Verify known payment card network prefix (IIN/BIN) & length
+    if !matches_card_network(&digits) {
+        return false;
+    }
+
+    // Luhn mod-10 algorithm
+    let mut sum: u32 = 0;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = d as u32;
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum % 10 == 0
+}
+
+fn matches_card_network(d: &[u8]) -> bool {
+    let len = d.len();
+    let p1 = d[0];
+    let p2 = d[0] as u16 * 10 + d[1] as u16;
+    let p4 = d[0] as u32 * 1000 + d[1] as u32 * 100 + d[2] as u32 * 10 + d[3] as u32;
+
+    // Visa: starts with 4, length 13, 16, or 19
+    if p1 == 4 && (len == 13 || len == 16 || len == 19) {
+        return true;
+    }
+    // Mastercard: 51-55 or 2221-2720, length 16
+    if len == 16 && ((51..=55).contains(&p2) || (2221..=2720).contains(&p4)) {
+        return true;
+    }
+    // American Express: 34 or 37, length 15
+    if len == 15 && (p2 == 34 || p2 == 37) {
+        return true;
+    }
+    // Discover: 6011, 65, or 644-649, length 16 or 19
+    if (len == 16 || len == 19)
+        && (p4 == 6011 || p2 == 65 || (6440..=6499).contains(&p4))
+    {
+        return true;
+    }
+    // JCB: 3528-3589, length 16-19
+    if (16..=19).contains(&len) && (3528..=3589).contains(&p4) {
+        return true;
+    }
+    // Diners Club: 300-305, 36, 38, length 14
+    if len == 14 && ((3000..=3059).contains(&p4) || p2 == 36 || p2 == 38) {
+        return true;
+    }
+    false
+}
+
+/// Validates US SSN format rules (SSA area/group/serial exclusions + known dummy SSNs).
+pub fn validate_us_ssn(raw: &str) -> bool {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 9 {
+        return false;
+    }
+    // Known example/advertising SSNs
+    if matches!(
+        digits.as_str(),
+        "123456789" | "987654321" | "078051120" | "219099999" | "111111111" | "222222222"
+            | "333333333" | "444444444" | "555555555" | "777777777" | "888888888"
+    ) {
+        return false;
+    }
+
+    let area: u16 = digits[0..3].parse().unwrap_or(0);
+    let group: u16 = digits[3..5].parse().unwrap_or(0);
+    let serial: u16 = digits[5..9].parse().unwrap_or(0);
+
+    // SSA never issues area 000, 666, or 900-999; group 00; or serial 0000
+    if area == 0 || area == 666 || area >= 900 || group == 0 || serial == 0 {
+        return false;
+    }
+    true
+}
+
+/// Validates International Bank Account Number (IBAN) using ISO 13616 mod-97 checksum.
+pub fn validate_iban(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    if !(15..=34).contains(&cleaned.len()) {
+        return false;
+    }
+    let bytes = cleaned.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes[1].is_ascii_alphabetic()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+    {
+        return false;
+    }
+
+    // Move first 4 chars to end and compute mod 97 incrementally
+    let rearranged = cleaned[4..].bytes().chain(cleaned[..4].bytes());
+    let mut rem: u32 = 0;
+    for b in rearranged {
+        if b.is_ascii_digit() {
+            rem = (rem * 10 + (b - b'0') as u32) % 97;
+        } else if b.is_ascii_uppercase() {
+            let val = (b - b'A' + 10) as u32;
+            rem = (rem * 100 + val) % 97;
+        } else {
+            return false;
+        }
+    }
+    rem == 1
+}
+
+/// Validates 9-digit US ABA bank routing number checksum and Federal Reserve symbol.
+pub fn validate_us_routing(raw: &str) -> bool {
+    let digits: Vec<u32> = raw
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| (b - b'0') as u32)
+        .collect();
+    if digits.len() != 9 {
+        return false;
+    }
+    let prefix = digits[0] * 10 + digits[1];
+    let valid_prefix = (0..=12).contains(&prefix)
+        || (21..=32).contains(&prefix)
+        || (61..=72).contains(&prefix)
+        || prefix == 80;
+    if !valid_prefix {
+        return false;
+    }
+    let checksum = 3 * (digits[0] + digits[3] + digits[6])
+        + 7 * (digits[1] + digits[4] + digits[7])
+        + (digits[2] + digits[5] + digits[8]);
+    checksum % 10 == 0
+}
+
+/// Filters out common placeholder/system email addresses to reduce PII noise.
+pub fn validate_email(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let Some((local, domain)) = lower.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+        return false;
+    }
+    const IGNORED_DOMAINS: &[&str] = &[
+        "example.com",
+        "example.org",
+        "example.net",
+        "test.com",
+        "localhost",
+        "invalid",
+        "users.noreply.github.com",
+        "placeholder.com",
+        "domain.com",
+        "email.com",
+        "company.com",
+    ];
+    if IGNORED_DOMAINS
+        .iter()
+        .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+    {
+        return false;
+    }
+    const IGNORED_LOCALS: &[&str] = &[
+        "noreply",
+        "no-reply",
+        "donotreply",
+        "postmaster",
+        "webmaster",
+        "hostmaster",
+        "mailer-daemon",
+        "user",
+        "username",
+        "yourname",
+        "someone",
+    ];
+    if IGNORED_LOCALS.contains(&local) {
+        return false;
+    }
+    true
+}
+
+/// Validates phone numbers while excluding fictional 555-01xx and trivial repeated/sequential numbers.
+pub fn validate_phone(raw: &str) -> bool {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(10..=15).contains(&digits.len()) {
+        return false;
+    }
+    if digits.bytes().all(|b| b == digits.as_bytes()[0]) {
+        return false;
+    }
+    if digits.contains("1234567") || digits.contains("0000000") || digits.contains("55501") {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_luhn_card() {
+        // Valid Luhn Visa / Amex / Mastercard numbers
+        assert!(validate_luhn_card("4532-0151-1283-0366"));
+        assert!(validate_luhn_card("5425 2334 3010 9903"));
+        assert!(validate_luhn_card("378282246310005"));
+        // Invalid checksum
+        assert!(!validate_luhn_card("4532-0151-1283-0367"));
+        // All zeros
+        assert!(!validate_luhn_card("0000-0000-0000-0000"));
+        // Non-card prefix
+        assert!(!validate_luhn_card("9999-9999-9999-9994"));
+    }
+
+    #[test]
+    fn test_us_ssn() {
+        assert!(validate_us_ssn("412-89-3421"));
+        assert!(!validate_us_ssn("000-12-3456"));
+        assert!(!validate_us_ssn("666-12-3456"));
+        assert!(!validate_us_ssn("901-12-3456"));
+        assert!(!validate_us_ssn("123-45-6789"));
+        assert!(!validate_us_ssn("412-00-3421"));
+        assert!(!validate_us_ssn("412-89-0000"));
+    }
+
+    #[test]
+    fn test_iban() {
+        assert!(validate_iban("DE89 3704 0044 0532 0130 00"));
+        assert!(validate_iban("GB29NWBK60161331926819"));
+        assert!(!validate_iban("DE89 3704 0044 0532 0130 01"));
+    }
+
+    #[test]
+    fn test_us_routing() {
+        assert!(validate_us_routing("021000021")); // JPMorgan Chase NY
+        assert!(!validate_us_routing("021000022"));
+        assert!(!validate_us_routing("991000021"));
+    }
+
+    #[test]
+    fn test_email_and_phone() {
+        assert!(validate_email("alice.smith@acme-corp.io"));
+        assert!(!validate_email("alice@example.com"));
+        assert!(!validate_email("noreply@acme-corp.io"));
+        assert!(validate_phone("+1 (415) 890-4321"));
+        assert!(!validate_phone("555-0199-000"));
+        assert!(!validate_phone("123-456-7890"));
+    }
+}

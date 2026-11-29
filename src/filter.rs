@@ -1,0 +1,196 @@
+use regex::Regex;
+use std::path::Path;
+
+/// Inline suppression markers that silence findings on a line.
+const INLINE_IGNORE_MARKERS: &[&str] = &[
+    "keyhound:ignore",
+    "gitleaks:allow",
+    "pragma: allowlist secret",
+    "nosec",
+    "secret-scan:ignore",
+];
+
+/// Common placeholder/example substrings (checked case-insensitively).
+const PLACEHOLDER_SUBSTRINGS: &[&str] = &[
+    "example",
+    "changeme",
+    "your_api_key",
+    "your-api-key",
+    "your_secret",
+    "your-secret",
+    "your_token",
+    "your-token",
+    "placeholder",
+    "replace_me",
+    "replace-me",
+    "insert_here",
+    "dummy",
+    "faketoken",
+    "fake_key",
+    "fake-key",
+    "test_key",
+    "test_secret",
+    "test_token",
+    "sample_key",
+    "xxxxxxxx",
+    "00000000",
+    "11111111",
+    "12345678",
+    "abcdefgh",
+    "redacted",
+    "********",
+    "<your",
+    "todo",
+];
+
+/// Lockfiles and generated assets that produce high-entropy hashes rather than secrets.
+const SKIPPED_FILENAMES: &[&str] = &[
+    "cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "composer.lock",
+    "poetry.lock",
+    "pipfile.lock",
+    "gemfile.lock",
+    "go.sum",
+    "flake.lock",
+    "bun.lockb",
+];
+
+const SKIPPED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tiff", "svg",
+    "woff", "woff2", "ttf", "otf", "eot",
+    "pdf", "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "jar", "war", "whl",
+    "exe", "dll", "so", "dylib", "o", "a", "wasm", "pyc", "class",
+    "mp3", "mp4", "mov", "avi", "mkv", "wav", "flac",
+    "sqlite", "db", "parquet",
+];
+
+/// Returns true if the path should be skipped by default based on filename or extension.
+pub fn is_default_skipped_path(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if SKIPPED_FILENAMES.contains(&lower.as_str()) {
+            return true;
+        }
+        if lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".map") {
+            return true;
+        }
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if SKIPPED_EXTENSIONS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast binary check: looks for NUL bytes in the first 8 KiB.
+pub fn is_likely_binary(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(8192);
+    bytes[..sample_len].contains(&0)
+}
+
+/// Checks if the line contains an inline suppression directive.
+pub fn has_inline_ignore(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    INLINE_IGNORE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Checks if a candidate secret looks like a template variable, env ref, or placeholder.
+pub fn is_likely_placeholder(secret: &str) -> bool {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Template / variable references like ${API_KEY}, $SECRET, {{token}}, %KEY%
+    if trimmed.starts_with("${")
+        || trimmed.contains("${")
+        || trimmed.starts_with("{{")
+        || trimmed.contains("{{")
+        || trimmed.starts_with("process.env.")
+        || trimmed.starts_with("os.environ")
+        || trimmed.starts_with("ENV[")
+        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+        || (trimmed.contains('<') && trimmed.contains('>'))
+        || (trimmed.starts_with('$') && !trimmed.contains(' ') && trimmed.len() < 40)
+    {
+        return true;
+    }
+
+    // URLs / file paths / import specifiers mistaken for generic secrets
+    if trimmed.starts_with("http://") && !trimmed.contains('@')
+        || trimmed.starts_with("https://") && !trimmed.contains('@')
+        || trimmed.starts_with("file://")
+    {
+        return true;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if PLACEHOLDER_SUBSTRINGS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    // Reject strings dominated by a single repeated character (e.g., "aaaaaaaaaaaa...")
+    if trimmed.len() >= 8 {
+        let mut counts = [0usize; 256];
+        for &b in trimmed.as_bytes() {
+            counts[b as usize] += 1;
+        }
+        let max_count = counts.into_iter().max().unwrap_or(0);
+        if (max_count as f64 / trimmed.len() as f64) > 0.65 {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Allowlist compiled from config / CLI options.
+#[derive(Debug, Default)]
+pub struct Allowlist {
+    pub path_patterns: Vec<Regex>,
+    pub secret_patterns: Vec<Regex>,
+}
+
+impl Allowlist {
+    pub fn is_path_allowed(&self, path: &str) -> bool {
+        self.path_patterns.iter().any(|re| re.is_match(path))
+    }
+
+    pub fn is_secret_allowed(&self, secret: &str) -> bool {
+        self.secret_patterns.iter().any(|re| re.is_match(secret))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_placeholders() {
+        assert!(is_likely_placeholder("YOUR_API_KEY_HERE"));
+        assert!(is_likely_placeholder("${STRIPE_SECRET}"));
+        assert!(is_likely_placeholder("AKIAIOSFODNN7EXAMPLE"));
+        assert!(is_likely_placeholder("aaaaaaaaaaaaaaaaaaaa"));
+        assert!(!is_likely_placeholder("ghp_9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ"));
+    }
+
+    #[test]
+    fn test_inline_ignore() {
+        assert!(has_inline_ignore("const k = 'abc'; // keyhound:ignore"));
+        assert!(has_inline_ignore("token = 'xyz' # gitleaks:allow"));
+        assert!(!has_inline_ignore("const k = 'abc';"));
+    }
+
+    #[test]
+    fn test_skipped_paths() {
+        assert!(is_default_skipped_path(Path::new("Cargo.lock")));
+        assert!(is_default_skipped_path(Path::new("assets/bundle.min.js")));
+        assert!(is_default_skipped_path(Path::new("img/logo.png")));
+        assert!(!is_default_skipped_path(Path::new("src/config.rs")));
+    }
+}

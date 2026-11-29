@@ -1,0 +1,525 @@
+use crate::model::{RuleCategory, Severity};
+use crate::validators::ValidatorKind;
+use anyhow::{Context, Result};
+use regex::{Regex, RegexSet};
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct RuleSpec {
+    pub id: String,
+    pub category: RuleCategory,
+    pub description: String,
+    pub severity: Severity,
+    pub pattern: String,
+    /// Which capture group holds the actual match (0 = full match, 1+ = capture group).
+    pub secret_group: usize,
+    /// Optional minimum Shannon entropy required for the extracted match.
+    pub min_entropy: Option<f64>,
+    /// Whether this rule is a generic/heuristic rule (can be disabled via --no-entropy).
+    pub is_generic: bool,
+    /// Optional minimum distinct character classes (lower/upper/digit/symbol).
+    pub min_char_classes: Option<u8>,
+    /// Optional algorithmic validator (Luhn, SSN, IBAN, ABA routing, email, phone).
+    pub validator: Option<ValidatorKind>,
+}
+
+pub struct CompiledRule {
+    pub spec: RuleSpec,
+    pub regex: Regex,
+}
+
+pub struct RuleEngine {
+    pub regex_set: RegexSet,
+    pub rules: Vec<CompiledRule>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RuleBuildOptions {
+    pub include_secrets: bool,
+    pub include_pii: bool,
+    pub include_generic: bool,
+}
+
+impl Default for RuleBuildOptions {
+    fn default() -> Self {
+        Self {
+            include_secrets: true,
+            include_pii: false,
+            include_generic: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CustomConfig {
+    #[serde(default)]
+    pub rules: Vec<CustomRuleToml>,
+    #[serde(default)]
+    pub allowlist: CustomAllowlistToml,
+}
+
+fn default_category() -> RuleCategory {
+    RuleCategory::Secret
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CustomRuleToml {
+    pub id: String,
+    #[serde(default = "default_category")]
+    pub category: RuleCategory,
+    pub description: String,
+    pub severity: Severity,
+    pub pattern: String,
+    #[serde(default)]
+    pub secret_group: usize,
+    pub min_entropy: Option<f64>,
+    #[serde(default)]
+    pub is_generic: bool,
+    pub min_char_classes: Option<u8>,
+    pub validator: Option<ValidatorKind>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CustomAllowlistToml {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+}
+
+impl RuleEngine {
+    pub fn build(include_generic: bool, extra_rules: Vec<RuleSpec>) -> Result<Self> {
+        Self::build_with_options(
+            RuleBuildOptions {
+                include_secrets: true,
+                include_pii: false,
+                include_generic,
+            },
+            extra_rules,
+        )
+    }
+
+    pub fn build_with_options(opts: RuleBuildOptions, extra_rules: Vec<RuleSpec>) -> Result<Self> {
+        let mut specs = Vec::new();
+        if opts.include_secrets {
+            specs.extend(builtin_secret_rules());
+        }
+        if opts.include_pii {
+            specs.extend(builtin_pii_and_financial_rules());
+        }
+        specs.extend(extra_rules);
+
+        if !opts.include_generic {
+            specs.retain(|r| !r.is_generic);
+        }
+
+        let patterns: Vec<&str> = specs.iter().map(|r| r.pattern.as_str()).collect();
+        let regex_set = RegexSet::new(&patterns).context("failed to compile RegexSet")?;
+
+        let mut rules = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let regex = Regex::new(&spec.pattern)
+                .with_context(|| format!("invalid regex in rule '{}'", spec.id))?;
+            rules.push(CompiledRule { spec, regex });
+        }
+
+        Ok(Self { regex_set, rules })
+    }
+}
+
+pub fn load_custom_config(path: &Path) -> Result<CustomConfig> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read config file {}", path.display()))?;
+    let cfg: CustomConfig = toml::from_str(&raw)
+        .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+    Ok(cfg)
+}
+
+impl From<CustomRuleToml> for RuleSpec {
+    fn from(r: CustomRuleToml) -> Self {
+        Self {
+            id: r.id,
+            category: r.category,
+            description: r.description,
+            severity: r.severity,
+            pattern: r.pattern,
+            secret_group: r.secret_group,
+            min_entropy: r.min_entropy,
+            is_generic: r.is_generic,
+            min_char_classes: r.min_char_classes,
+            validator: r.validator,
+        }
+    }
+}
+
+fn secret_rule(
+    id: &str,
+    description: &str,
+    severity: Severity,
+    pattern: &str,
+    min_entropy: Option<f64>,
+    min_char_classes: Option<u8>,
+) -> RuleSpec {
+    RuleSpec {
+        id: id.into(),
+        category: RuleCategory::Secret,
+        description: description.into(),
+        severity,
+        pattern: pattern.into(),
+        secret_group: 1,
+        min_entropy,
+        is_generic: false,
+        min_char_classes,
+        validator: None,
+    }
+}
+
+pub fn builtin_secret_rules() -> Vec<RuleSpec> {
+    let mut rules = vec![
+        // --- Cloud Providers ---
+        secret_rule(
+            "aws-access-key-id",
+            "AWS Access Key ID",
+            Severity::High,
+            r"\b((?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16})\b",
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "aws-secret-access-key",
+            "AWS Secret Access Key",
+            Severity::Critical,
+            r#"(?i)aws[_\-. ]?secret[_\-. ]?(?:access[_\-. ]?)?key["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?"#,
+            Some(4.2),
+            Some(3),
+        ),
+        secret_rule(
+            "gcp-api-key",
+            "Google Cloud / Firebase API Key",
+            Severity::High,
+            r"\b(AIza[0-9A-Za-z\-_]{35})\b",
+            Some(3.8),
+            Some(3),
+        ),
+        secret_rule(
+            "gcp-oauth-access-token",
+            "Google OAuth2 Access Token",
+            Severity::High,
+            r"\b(ya29\.[0-9A-Za-z\-_]{30,})\b",
+            Some(3.8),
+            Some(3),
+        ),
+        secret_rule(
+            "azure-storage-connection-string",
+            "Azure Storage Account Key",
+            Severity::Critical,
+            r"(?i)AccountKey=([A-Za-z0-9+/]{86}==)",
+            Some(4.5),
+            Some(3),
+        ),
+        // --- Code Hosting & Package Registries ---
+        secret_rule(
+            "github-pat",
+            "GitHub Personal / OAuth / App Token",
+            Severity::Critical,
+            r"\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "github-fine-grained-pat",
+            "GitHub Fine-Grained Personal Access Token",
+            Severity::Critical,
+            r"\b(github_pat_[A-Za-z0-9_]{82})\b",
+            Some(3.8),
+            Some(2),
+        ),
+        secret_rule(
+            "gitlab-pat",
+            "GitLab Personal Access Token",
+            Severity::Critical,
+            r"\b(glpat-[A-Za-z0-9\-_]{20,})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "npm-access-token",
+            "npm Access Token",
+            Severity::Critical,
+            r"\b(npm_[A-Za-z0-9]{36})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "pypi-api-token",
+            "PyPI Upload API Token",
+            Severity::Critical,
+            r"\b(pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,})\b",
+            Some(4.0),
+            Some(3),
+        ),
+        secret_rule(
+            "docker-pat",
+            "Docker Hub Personal Access Token",
+            Severity::High,
+            r"\b(dckr_pat_[A-Za-z0-9\-_]{27})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "huggingface-token",
+            "Hugging Face API Token",
+            Severity::High,
+            r"\b(hf_[A-Za-z]{34})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        // --- AI & SaaS ---
+        secret_rule(
+            "openai-api-key",
+            "OpenAI API Key",
+            Severity::Critical,
+            r"\b(sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,})\b",
+            Some(4.0),
+            Some(3),
+        ),
+        secret_rule(
+            "anthropic-api-key",
+            "Anthropic API Key",
+            Severity::Critical,
+            r"\b(sk-ant-api03-[A-Za-z0-9\-_]{80,})\b",
+            Some(4.2),
+            Some(3),
+        ),
+        secret_rule(
+            "stripe-live-key",
+            "Stripe Live / Restricted API Key",
+            Severity::Critical,
+            r"\b((?:sk|rk)_live_[0-9a-zA-Z]{24,})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "slack-token",
+            "Slack Bot / User / App Token",
+            Severity::High,
+            r"\b(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24})\b",
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "slack-webhook",
+            "Slack Incoming Webhook URL",
+            Severity::Medium,
+            r"(https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{24})",
+            None,
+            None,
+        ),
+        secret_rule(
+            "discord-webhook",
+            "Discord Webhook URL",
+            Severity::Medium,
+            r"(https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{60,})",
+            None,
+            None,
+        ),
+        secret_rule(
+            "sendgrid-api-key",
+            "SendGrid API Key",
+            Severity::High,
+            r"\b(SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43})\b",
+            Some(4.2),
+            Some(3),
+        ),
+        secret_rule(
+            "twilio-api-key",
+            "Twilio API Key",
+            Severity::High,
+            r#"(?i)twilio[^=\n]{0,30}[:=]\s*["']?(SK[0-9a-fA-F]{32})["']?"#,
+            Some(3.3),
+            Some(2),
+        ),
+        secret_rule(
+            "shopify-access-token",
+            "Shopify Access / Private App Token",
+            Severity::High,
+            r"\b(shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32})\b",
+            Some(3.3),
+            Some(2),
+        ),
+        secret_rule(
+            "telegram-bot-token",
+            "Telegram Bot API Token",
+            Severity::High,
+            r"\b([0-9]{8,10}:AA[A-Za-z0-9_\-]{33})\b",
+            Some(3.8),
+            Some(3),
+        ),
+        // --- Cryptographic Keys, Auth & Databases ---
+        secret_rule(
+            "private-key-pem",
+            "Private Key PEM Header",
+            Severity::Critical,
+            r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)",
+            None,
+            None,
+        ),
+        secret_rule(
+            "database-connection-uri",
+            "Database Connection String with Embedded Credentials",
+            Severity::High,
+            r#"((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^/\s:@]+:[^/\s@]{6,}@[^\s'"`]+)"#,
+            Some(3.2),
+            Some(2),
+        ),
+        secret_rule(
+            "jwt-token",
+            "JSON Web Token (JWT)",
+            Severity::Medium,
+            r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{16,})\b",
+            Some(4.2),
+            Some(3),
+        ),
+        secret_rule(
+            "bearer-token-header",
+            "Hardcoded Authorization Bearer Token",
+            Severity::Medium,
+            r#"(?i)authorization["']?\s*[:=]\s*["']?Bearer\s+([A-Za-z0-9\-._~+/]{24,}=*)["']?"#,
+            Some(4.0),
+            Some(3),
+        ),
+    ];
+
+    // Generic High-Entropy Secret Assignment
+    rules.push(RuleSpec {
+        id: "generic-high-entropy-secret".into(),
+        category: RuleCategory::Secret,
+        description: "High-Entropy Secret / Credential Assignment".into(),
+        severity: Severity::Low,
+        pattern: r#"(?i)\b(?:api[_\-.]?key|secret[_\-.]?key|access[_\-.]?token|auth[_\-.]?token|client[_\-.]?secret|private[_\-.]?key|db[_\-.]?pass(?:word)?|password|passwd|bearer[_\-.]?token|signing[_\-.]?secret)\b["']?\s*[:=]\s*["']([A-Za-z0-9+/=_\-!@#$%^&*]{16,120})["']"#.into(),
+        secret_group: 1,
+        min_entropy: Some(4.1),
+        is_generic: true,
+        min_char_classes: Some(3),
+        validator: None,
+    });
+
+    rules
+}
+
+/// PII and Financial/Payment Card rules (enabled via `--pii` or `--only-pii`).
+pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
+    vec![
+        // --- Financial / PCI-DSS ---
+        RuleSpec {
+            id: "credit-card-number".into(),
+            category: RuleCategory::Financial,
+            description: "Payment Card Number (Luhn-validated Visa/MC/Amex/Discover/JCB/Diners)".into(),
+            severity: Severity::Critical,
+            pattern: r"\b((?:4[0-9]{3}|5[1-5][0-9]{2}|222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720|3[47][0-9]{2}|6011|65[0-9]{2}|64[4-9][0-9]|35[2-8][0-9]|30[0-5][0-9]|36[0-9]{2}|38[0-9]{2})(?:[ -]?[0-9]{3,4}){2,4})\b".into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::LuhnCard),
+        },
+        RuleSpec {
+            id: "iban-account-number".into(),
+            category: RuleCategory::Financial,
+            description: "International Bank Account Number (IBAN, mod-97 validated)".into(),
+            severity: Severity::High,
+            pattern: r"\b([A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]{4}){3,7}(?:[ ]?[A-Z0-9]{1,3})?)\b".into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::Iban),
+        },
+        RuleSpec {
+            id: "us-bank-routing-number".into(),
+            category: RuleCategory::Financial,
+            description: "US ABA Bank Routing Number (checksum validated)".into(),
+            severity: Severity::Medium,
+            pattern: r#"(?i)\b(?:routing[_\-. ]?(?:number|num|no|#)?|aba[_\-. ]?routing)\b["']?\s*[:=]\s*["']?([0-9]{9})["']?"#.into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::UsRouting),
+        },
+        // --- Personally Identifiable Information (PII) ---
+        RuleSpec {
+            id: "us-ssn".into(),
+            category: RuleCategory::Pii,
+            description: "US Social Security Number (AAA-GG-SSSS, SSA-validated)".into(),
+            severity: Severity::Critical,
+            pattern: r"\b([0-8][0-9]{2}-[0-9]{2}-[0-9]{4})\b".into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::UsSsn),
+        },
+        RuleSpec {
+            id: "us-ssn-contextual".into(),
+            category: RuleCategory::Pii,
+            description: "US Social Security Number (unformatted, contextual)".into(),
+            severity: Severity::Critical,
+            pattern: r#"(?i)\b(?:ssn|social[_\-. ]?security(?:[_\-. ]?(?:number|num|no))?)\b["']?\s*[:=]\s*["']?([0-8][0-9]{8})["']?"#.into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::UsSsn),
+        },
+        RuleSpec {
+            id: "us-passport-number".into(),
+            category: RuleCategory::Pii,
+            description: "Passport Number (contextual)".into(),
+            severity: Severity::High,
+            pattern: r#"(?i)\bpassport[_\-. ]?(?:number|num|no|id|#)\b["']?\s*[:=]\s*["']?([A-Z0-9]{8,9})["']?"#.into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: None,
+        },
+        RuleSpec {
+            id: "date-of-birth".into(),
+            category: RuleCategory::Pii,
+            description: "Date of Birth (contextual PII)".into(),
+            severity: Severity::Medium,
+            pattern: r#"(?i)\b(?:dob|date[_\-. ]?of[_\-. ]?birth|birth[_\-. ]?date)\b["']?\s*[:=]\s*["']?((?:19|20)[0-9]{2}[-/](?:0[1-9]|1[0-2])[-/](?:0[1-9]|[12][0-9]|3[01])|(?:0[1-9]|1[0-2])[-/](?:0[1-9]|[12][0-9]|3[01])[-/](?:19|20)[0-9]{2})["']?"#.into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: None,
+        },
+        RuleSpec {
+            id: "phone-number".into(),
+            category: RuleCategory::Pii,
+            description: "Phone Number (US/International)".into(),
+            severity: Severity::Low,
+            pattern: r"(?:\b(\+[1-9][0-9]{0,2}[ .-]\(?[0-9]{3}\)?[ .-][0-9]{3}[ .-][0-9]{4})\b|(?i)\b(?:phone|tel|mobile|cell)[_\-. ]?(?:number|num|no)?\b[^0-9\n]{1,6}(\(?[0-9]{3}\)?[ .-][0-9]{3}[ .-][0-9]{4})\b)".into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::Phone),
+        },
+        RuleSpec {
+            id: "email-address".into(),
+            category: RuleCategory::Pii,
+            description: "Email Address (PII)".into(),
+            severity: Severity::Low,
+            pattern: r"\b([A-Za-z0-9._%+\-]{2,}@[A-Za-z0-9.\-]+\.[A-Za-z]{2,12})\b".into(),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: Some(ValidatorKind::Email),
+        },
+    ]
+}
