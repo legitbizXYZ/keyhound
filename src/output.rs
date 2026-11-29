@@ -38,110 +38,129 @@ pub fn render_report<W: Write>(
     }
 }
 
-fn severity_badge(sev: Severity) -> ColoredString {
+/// Fixed-width, colour-coded severity label (`CRIT`, `HIGH`, `MED `, `LOW `).
+pub fn severity_badge(sev: Severity) -> ColoredString {
     match sev {
-        Severity::Critical => "CRITICAL".red().bold(),
+        Severity::Critical => "CRIT".red().bold(),
         Severity::High => "HIGH".bright_red().bold(),
-        Severity::Medium => "MEDIUM".yellow().bold(),
-        Severity::Low => "LOW".cyan().bold(),
+        Severity::Medium => "MED ".yellow().bold(),
+        Severity::Low => "LOW ".blue().bold(),
     }
 }
 
 fn format_stats_tail(report: &ScanReport) -> String {
-    let mut parts = vec![format!("{} files", report.stats.files_scanned)];
-    if report.stats.archives_scanned > 0 {
-        parts.push(format!("{} archives", report.stats.archives_scanned));
+    let s = &report.stats;
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let mut parts = Vec::new();
+    if s.commits_scanned > 0 {
+        parts.push(plural(s.commits_scanned, "commit"));
     }
-    if report.stats.commits_scanned > 0 {
-        parts.push(format!("{} commits", report.stats.commits_scanned));
+    parts.push(plural(s.files_scanned, "file"));
+    if s.archives_scanned > 0 {
+        parts.push(plural(s.archives_scanned, "archive"));
     }
-    parts.push(format!(
-        "{:.2} MB in {} ms",
-        report.stats.bytes_scanned as f64 / (1024.0 * 1024.0),
-        report.stats.duration_ms
-    ));
-    parts.join(", ")
+    if s.emails_scanned > 0 {
+        parts.push(plural(s.emails_scanned, "email"));
+    }
+    let mb = s.bytes_scanned as f64 / (1024.0 * 1024.0);
+    format!("{} · {mb:.1} MB in {} ms", parts.join(" · "), s.duration_ms)
+}
+
+/// The preview with the reported value picked out.
+fn highlight_preview(preview: &str, value: &str) -> String {
+    match preview.find(value).filter(|_| !value.is_empty()) {
+        Some(i) => format!(
+            "{}{}{}",
+            preview[..i].dimmed(),
+            value.bright_white().bold(),
+            preview[i + value.len()..].dimmed()
+        ),
+        None => preview.dimmed().to_string(),
+    }
 }
 
 fn render_pretty<W: Write>(report: &ScanReport, w: &mut W) -> Result<()> {
     if report.findings.is_empty() {
         writeln!(
             w,
-            "{} No secrets found ({})",
-            "OK".green().bold(),
-            format_stats_tail(report)
+            "{} {}  {}",
+            "✓".green().bold(),
+            "clean".green().bold(),
+            format_stats_tail(report).dimmed()
         )?;
         return Ok(());
     }
 
+    let rule_w = report
+        .findings
+        .iter()
+        .map(|f| f.rule_id.len())
+        .max()
+        .unwrap_or(0)
+        .min(32);
+    writeln!(w)?;
     for f in &report.findings {
         writeln!(
             w,
-            "[{}] [{}] {}  {}",
+            "  {}  {:<rule_w$}  {}{}",
             severity_badge(f.severity),
-            f.category.as_str().to_ascii_uppercase().magenta(),
             f.rule_id.bold(),
-            format!("(entropy: {:.2}, fp: {})", f.entropy, f.fingerprint).dimmed()
+            f.path,
+            format!(":{}:{}", f.line, f.column).dimmed(),
         )?;
-        writeln!(
-            w,
-            "  {} {}:{}:{}",
-            "-->".blue().bold(),
-            f.path.underline(),
-            f.line,
-            f.column
-        )?;
+        writeln!(w, "        {}", highlight_preview(&f.line_preview, &f.secret))?;
         if let Some(ref c) = f.commit {
             let short_sha = &c.sha[..c.sha.len().min(10)];
+            let date = c.date.get(..10).unwrap_or(&c.date);
             writeln!(
                 w,
-                "  {} {} by {} ({}) — {}",
-                "git".magenta().bold(),
+                "        {} {}",
                 short_sha.yellow(),
-                c.author,
-                c.date,
-                c.subject.dimmed()
+                format!("· {} · {} · {}", c.author, date, c.subject).dimmed()
             )?;
         }
-        writeln!(w, "  {} {}", "match:".dimmed(), f.secret.bright_white().bold())?;
-        writeln!(w, "  {} {}", "line: ".dimmed(), f.line_preview)?;
         writeln!(w)?;
     }
 
-    let crit = report
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Critical)
-        .count();
-    let high = report
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::High)
-        .count();
-    let med = report
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Medium)
-        .count();
-    let low = report
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Low)
-        .count();
-
+    let mut counts = Vec::new();
+    for sev in [Severity::Critical, Severity::High, Severity::Medium, Severity::Low] {
+        let n = report.findings.iter().filter(|f| f.severity == sev).count();
+        if n > 0 {
+            let label = match sev {
+                Severity::Critical => "critical".red(),
+                Severity::High => "high".bright_red(),
+                Severity::Medium => "medium".yellow(),
+                Severity::Low => "low".blue(),
+            };
+            counts.push(format!("{n} {label}"));
+        }
+    }
+    let n = report.findings.len();
     writeln!(
         w,
-        "{} {} finding(s) [{} critical, {} high, {} medium, {} low] | {}",
-        "SUMMARY".bold(),
-        report.findings.len().to_string().red().bold(),
-        crit,
-        high,
-        med,
-        low,
-        format_stats_tail(report)
+        "{} {}  {}  {}",
+        "✗".red().bold(),
+        format!("{n} finding{}", if n == 1 { "" } else { "s" }).bold(),
+        counts.join(" · "),
+        format_stats_tail(report).dimmed()
     )?;
-
     Ok(())
+}
+
+/// Percent-encodes a path into a relative URI reference for SARIF. Encoding ':'
+/// matters: `a.zip::x` would otherwise parse as a URI with scheme `a.zip`.
+fn sarif_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len());
+    for b in normalized.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn render_sarif<W: Write>(report: &ScanReport, rules: &[RuleSpec], w: &mut W) -> Result<()> {
@@ -186,7 +205,7 @@ fn render_sarif<W: Write>(report: &ScanReport, rules: &[RuleSpec], w: &mut W) ->
                 },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": { "uri": f.path },
+                        "artifactLocation": { "uri": sarif_uri(&f.path) },
                         "region": {
                             "startLine": f.line,
                             "startColumn": f.column

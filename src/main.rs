@@ -48,6 +48,10 @@ enum Commands {
         #[arg(short = 'a', long)]
         scan_archives: bool,
 
+        /// Don't parse .eml / .mbox files or decode their attachments
+        #[arg(long)]
+        no_mail: bool,
+
         /// Maximum file or archive-entry size in bytes to scan (default: 2 MiB)
         #[arg(long, default_value_t = 2 * 1024 * 1024)]
         max_file_size: u64,
@@ -89,6 +93,10 @@ enum Commands {
         /// Report every commit occurrence instead of deduplicating by fingerprint
         #[arg(long)]
         all_occurrences: bool,
+
+        /// Scan all refs (every branch, tag and stash), not just HEAD's history
+        #[arg(long)]
+        all: bool,
     },
 
     /// Launch the interactive TUI dashboard (scans secrets, PII, cards, and archives)
@@ -108,6 +116,10 @@ enum Commands {
         /// Disable in-memory archive scanning in TUI mode
         #[arg(long)]
         no_archives: bool,
+
+        /// Don't parse .eml / .mbox files or decode their attachments
+        #[arg(long)]
+        no_mail: bool,
 
         /// Optional TOML config file for custom rules and allowlists
         #[arg(short = 'c', long)]
@@ -189,20 +201,50 @@ struct CommonScanArgs {
     fail_on_findings: bool,
 }
 
-fn build_engine_and_config(
-    common: &CommonScanArgs,
+/// Walk / archive / mail settings that only `scan` and `tui` expose.
+struct WalkOpts {
     include_ignored: bool,
     skip_hidden: bool,
     scan_archives: bool,
+    scan_mail: bool,
     max_file_size: u64,
     max_archive_bytes: u64,
     threads: Option<usize>,
-) -> Result<(RuleEngine, ScanConfig)> {
+    /// A missing baseline file is fine (the TUI creates it on `s`).
+    baseline_may_not_exist: bool,
+}
+
+impl Default for WalkOpts {
+    fn default() -> Self {
+        Self {
+            include_ignored: false,
+            skip_hidden: false,
+            scan_archives: false,
+            scan_mail: true,
+            max_file_size: 2 * 1024 * 1024,
+            max_archive_bytes: 64 * 1024 * 1024,
+            threads: None,
+            baseline_may_not_exist: false,
+        }
+    }
+}
+
+fn build_engine_and_config(common: &CommonScanArgs, w: WalkOpts) -> Result<(RuleEngine, ScanConfig)> {
     let mut extra_rules: Vec<RuleSpec> = Vec::new();
     let mut allowlist = Allowlist::default();
+    let mut fingerprint_key = std::env::var("KEYHOUND_FINGERPRINT_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .map(String::into_bytes);
 
     if let Some(ref cfg_path) = common.config {
         let custom = load_custom_config(cfg_path)?;
+        if fingerprint_key.is_none() {
+            fingerprint_key = custom
+                .fingerprint_key
+                .filter(|k| !k.is_empty())
+                .map(String::into_bytes);
+        }
         extra_rules.extend(custom.rules.into_iter().map(RuleSpec::from));
         for p in custom.allowlist.paths {
             allowlist.path_patterns.push(
@@ -216,7 +258,11 @@ fn build_engine_and_config(
         }
     }
 
-    let baseline = if let Some(ref b_path) = common.baseline {
+    let baseline_path = common
+        .baseline
+        .as_ref()
+        .filter(|p| !w.baseline_may_not_exist || p.exists());
+    let baseline = if let Some(b_path) = baseline_path {
         let raw = std::fs::read_to_string(b_path)
             .with_context(|| format!("failed to read baseline {}", b_path.display()))?;
         Baseline::from_report_json(&raw)
@@ -236,15 +282,17 @@ fn build_engine_and_config(
     let scan_cfg = ScanConfig {
         min_severity: common.min_severity,
         redact: !common.no_redact,
-        include_ignored,
-        include_hidden: !skip_hidden,
+        include_ignored: w.include_ignored,
+        include_hidden: !w.skip_hidden,
         skip_default_excludes: common.no_default_excludes,
-        scan_archives,
-        max_file_size,
-        max_archive_bytes,
-        threads,
+        scan_archives: w.scan_archives,
+        scan_mail: w.scan_mail,
+        max_file_size: w.max_file_size,
+        max_archive_bytes: w.max_archive_bytes,
+        threads: w.threads,
         allowlist,
         baseline,
+        fingerprint_key,
     };
 
     Ok((engine, scan_cfg))
@@ -255,7 +303,12 @@ fn write_report(
     common: &CommonScanArgs,
     engine: &RuleEngine,
 ) -> Result<()> {
+    use std::io::IsTerminal;
     let specs: Vec<RuleSpec> = engine.rules.iter().map(|r| r.spec.clone()).collect();
+    // Never write ANSI escapes into files or pipes.
+    if common.output.is_some() || !io::stdout().is_terminal() {
+        colored::control::set_override(false);
+    }
     if let Some(ref out_path) = common.output {
         let file = File::create(out_path)
             .with_context(|| format!("failed to create output file {}", out_path.display()))?;
@@ -269,6 +322,20 @@ fn write_report(
     Ok(())
 }
 
+fn launch_tui(
+    report: keyhound::model::ScanReport,
+    path: PathBuf,
+    common: &CommonScanArgs,
+    scan_cfg: ScanConfig,
+) -> Result<()> {
+    run_tui(
+        report,
+        path,
+        common.baseline.clone(),
+        scan_cfg.baseline.fingerprints,
+    )
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
 
@@ -279,22 +346,30 @@ fn run() -> Result<ExitCode> {
             include_ignored,
             skip_hidden,
             scan_archives,
+            no_mail,
             max_file_size,
             max_archive_size,
             threads,
         } => {
+            if common.interactive {
+                ensure_tty()?;
+            }
             let (engine, scan_cfg) = build_engine_and_config(
                 &common,
-                include_ignored,
-                skip_hidden,
-                scan_archives,
-                max_file_size,
-                max_archive_size,
-                threads,
+                WalkOpts {
+                    include_ignored,
+                    skip_hidden,
+                    scan_archives,
+                    scan_mail: !no_mail,
+                    max_file_size,
+                    max_archive_bytes: max_archive_size,
+                    threads,
+                    baseline_may_not_exist: common.interactive,
+                },
             )?;
             let report = scan_path(&path, &engine, &scan_cfg)?;
             if common.interactive {
-                run_tui(report, path)?;
+                launch_tui(report, path, &common, scan_cfg)?;
             } else {
                 write_report(&report, &common, &engine)?;
                 if common.fail_on_findings && !report.findings.is_empty() {
@@ -310,15 +385,17 @@ fn run() -> Result<ExitCode> {
             rev,
             since,
             all_occurrences,
+            all,
         } => {
+            if common.interactive {
+                ensure_tty()?;
+            }
             let (engine, scan_cfg) = build_engine_and_config(
                 &common,
-                false,
-                false,
-                false,
-                2 * 1024 * 1024,
-                64 * 1024 * 1024,
-                None,
+                WalkOpts {
+                    baseline_may_not_exist: common.interactive,
+                    ..WalkOpts::default()
+                },
             )?;
             let opts = GitScanOptions {
                 max_commits,
@@ -326,10 +403,11 @@ fn run() -> Result<ExitCode> {
                 since,
                 staged,
                 all_occurrences,
+                all_refs: all,
             };
             let report = scan_git(&path, &engine, &scan_cfg, &opts)?;
             if common.interactive {
-                run_tui(report, path)?;
+                launch_tui(report, path, &common, scan_cfg)?;
             } else {
                 write_report(&report, &common, &engine)?;
                 if common.fail_on_findings && !report.findings.is_empty() {
@@ -342,9 +420,11 @@ fn run() -> Result<ExitCode> {
             git,
             no_pii,
             no_archives,
+            no_mail,
             config,
             baseline,
         } => {
+            ensure_tty()?;
             let common = CommonScanArgs {
                 format: OutputFormat::Pretty,
                 output: None,
@@ -361,19 +441,19 @@ fn run() -> Result<ExitCode> {
             };
             let (engine, scan_cfg) = build_engine_and_config(
                 &common,
-                false,
-                false,
-                !no_archives,
-                2 * 1024 * 1024,
-                64 * 1024 * 1024,
-                None,
+                WalkOpts {
+                    scan_archives: !no_archives,
+                    scan_mail: !no_mail,
+                    baseline_may_not_exist: true,
+                    ..WalkOpts::default()
+                },
             )?;
             let report = if git {
                 scan_git(&path, &engine, &scan_cfg, &GitScanOptions::default())?
             } else {
                 scan_path(&path, &engine, &scan_cfg)?
             };
-            run_tui(report, path)?;
+            launch_tui(report, path, &common, scan_cfg)?;
         }
         Commands::Rules {
             config,
@@ -394,35 +474,44 @@ fn run() -> Result<ExitCode> {
                 },
                 extra_rules,
             )?;
-            println!(
-                "{:<34} {:<10} {:<10} {:<9} {}",
-                "RULE ID".bold(),
-                "CATEGORY".bold(),
-                "SEVERITY".bold(),
-                "ENTROPY".bold(),
-                "DESCRIPTION".bold()
-            );
-            println!("{}", "-".repeat(104));
-            for r in &engine.rules {
-                let ent = r
-                    .spec
-                    .min_entropy
-                    .map(|e| format!("{:.1}", e))
-                    .unwrap_or_else(|| "-".to_string());
-                println!(
-                    "{:<34} {:<10} {:<10} {:<9} {}",
-                    r.spec.id,
-                    r.spec.category.as_str(),
-                    r.spec.severity.as_str(),
-                    ent,
-                    r.spec.description
-                );
-            }
-            println!("\nTotal rules: {}", engine.rules.len());
+            print_rules(&engine);
         }
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn ensure_tty() -> Result<()> {
+    use std::io::IsTerminal;
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        anyhow::bail!("the TUI needs an interactive terminal (drop -i / use `scan` for pipes and CI)");
+    }
+    Ok(())
+}
+
+fn print_rules(engine: &RuleEngine) {
+    use keyhound::output::severity_badge;
+    let id_w = engine.rules.iter().map(|r| r.spec.id.len()).max().unwrap_or(10);
+    let mut last_cat = None;
+    for r in &engine.rules {
+        if last_cat != Some(r.spec.category) {
+            last_cat = Some(r.spec.category);
+            println!("\n{}", r.spec.category.as_str().to_ascii_uppercase().dimmed().bold());
+        }
+        let floor = r
+            .spec
+            .min_entropy
+            .map(|e| format!("H≥{e:.1}"))
+            .unwrap_or_default();
+        println!(
+            "  {}  {:<id_w$}  {}  {}",
+            severity_badge(r.spec.severity),
+            r.spec.id.bold(),
+            r.spec.description,
+            floor.dimmed(),
+        );
+    }
+    println!("\n{} rules", engine.rules.len().to_string().bold());
 }
 
 fn main() -> ExitCode {

@@ -106,6 +106,8 @@ fn test_git_history_catches_deleted_secret_and_staged() {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir.path())
+            // Isolate from the developer's global hooks / signing config.
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("git must be installed");
@@ -405,10 +407,145 @@ fn test_tui_app_filtering_baseline_and_in_place_redaction() {
     assert_eq!(app.filtered_indices.len(), 1);
     app.toggle_ignore_selected();
     let baseline_path = dir.path().join("keyhound-baseline.json");
-    assert_eq!(app.save_baseline(&baseline_path).unwrap(), 1);
+    assert_eq!(app.save_baseline(&baseline_path).unwrap(), (1, 1));
 
     // Verify file on disk has the GitHub PAT replaced with [REDACTED] while CC remains intact
     let updated = fs::read_to_string(&file_path).unwrap();
     assert!(updated.contains("GH=[REDACTED]\n"));
     assert!(updated.contains("CC=4532-0151-1283-0366\n"));
+}
+
+#[test]
+fn test_parallel_git_matches_single_process_and_keeps_introducing_commit() {
+    let dir = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    let token = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    // > PARALLEL_COMMIT_THRESHOLD commits; the secret is introduced at commit 10,
+    // removed, then re-added at commit 60 (same fingerprint).
+    for i in 0..80 {
+        let body = if (10..20).contains(&i) || i >= 60 {
+            format!("export TOKEN={token}\nn={i}\n")
+        } else {
+            format!("n={i}\n")
+        };
+        fs::write(dir.path().join("deploy.sh"), body).unwrap();
+        git(&["add", "deploy.sh"]);
+        git(&["commit", "-q", "-m", &format!("c{i}")]);
+    }
+
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let parallel_cfg = ScanConfig { threads: Some(4), ..Default::default() };
+    let single_cfg = ScanConfig { threads: Some(1), ..Default::default() };
+
+    let p = scan_git(dir.path(), &engine, &parallel_cfg, &GitScanOptions::default()).unwrap();
+    let s = scan_git(dir.path(), &engine, &single_cfg, &GitScanOptions::default()).unwrap();
+    assert_eq!(p.stats.commits_scanned, 80);
+    assert_eq!(s.stats.commits_scanned, 80);
+    assert_eq!(p.findings.len(), 1);
+    assert_eq!(p.findings[0].commit.as_ref().unwrap().subject, "c10");
+    assert_eq!(
+        p.findings.iter().map(|f| (&f.fingerprint, &f.commit.as_ref().unwrap().sha)).collect::<Vec<_>>(),
+        s.findings.iter().map(|f| (&f.fingerprint, &f.commit.as_ref().unwrap().sha)).collect::<Vec<_>>()
+    );
+
+    let all = GitScanOptions { all_occurrences: true, ..Default::default() };
+    let pa = scan_git(dir.path(), &engine, &parallel_cfg, &all).unwrap();
+    let sa = scan_git(dir.path(), &engine, &single_cfg, &all).unwrap();
+    assert_eq!(pa.findings.len(), 2, "added at c10 and again at c60");
+    assert_eq!(pa.findings.len(), sa.findings.len());
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |a, (i, &b)| a | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn test_email_files_decode_attachments_and_encoded_bodies() {
+    let dir = TempDir::new().unwrap();
+    let ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    let stripe = format!("{}{}", "sk_live_", "4eC39HqLyjWDarjtT1zdp7dc");
+    // Quoted-printable soft line break splits the key: invisible to a raw scan.
+    let (a, b) = stripe.split_at(12);
+    let eml = format!(
+        "From: ops@acme-corp.io\r\nSubject: creds\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+         --B\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+         key=3D{a}=\r\n{b}\r\n\
+         --B\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"prod.env\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--B--\r\n",
+        b64(format!("GH={ghp}\n").as_bytes())
+    );
+    fs::write(dir.path().join("creds.eml"), &eml).unwrap();
+    let mbox = format!(
+        "From a@b Mon Jan  1 00:00:00 2024\nFrom: a@b.io\nSubject: one\n\nnothing\n\n\
+         From a@b Mon Jan  2 00:00:00 2024\nFrom: a@b.io\nSubject: two\n\ninline {ghp}\n"
+    );
+    fs::write(dir.path().join("inbox.mbox"), mbox).unwrap();
+
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    let hits: Vec<(String, usize)> =
+        report.findings.iter().map(|f| (f.path.clone(), f.line)).collect();
+    assert!(hits.contains(&("creds.eml::prod.env".into(), 1)), "{hits:?}");
+    assert!(hits.contains(&("creds.eml::part-1.txt".into(), 1)), "{hits:?}");
+    assert!(hits.contains(&("inbox.mbox".into(), 11)), "{hits:?}");
+    assert_eq!(report.stats.emails_scanned, 3);
+
+    let off = ScanConfig { scan_mail: false, ..ScanConfig::default() };
+    let report = scan_path(dir.path(), &engine, &off).unwrap();
+    assert_eq!(report.findings.len(), 1, "only the plain inline mbox hit without mail parsing");
+}
+
+#[test]
+fn test_qp_secret_visible_raw_is_reported_once() {
+    let dir = TempDir::new().unwrap();
+    let ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    let eml = format!(
+        "From: a@b.io\nSubject: x\nContent-Type: text/plain\n\
+         Content-Transfer-Encoding: quoted-printable\n\ntoken {ghp}\n"
+    );
+    fs::write(dir.path().join("m.eml"), eml).unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert_eq!((report.findings[0].path.as_str(), report.findings[0].line), ("m.eml", 6));
+}
+
+#[test]
+fn test_long_line_window_edge_does_not_report_truncated_token() {
+    let dir = TempDir::new().unwrap();
+    let ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    // Make the token straddle the 32 KiB window boundary.
+    for pad in [32_768 - 20, 32_768 - 40, 32_768 - 4] {
+        let line = format!("{} {ghp} {}\n", "x".repeat(pad), "y".repeat(40_000));
+        fs::write(dir.path().join("min.txt"), line).unwrap();
+        let engine = RuleEngine::build(true, vec![]).unwrap();
+        let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+        let secrets: Vec<&str> = report.findings.iter().map(|f| f.raw_secret.as_str()).collect();
+        assert_eq!(secrets, vec![ghp.as_str()], "pad {pad}");
+    }
 }

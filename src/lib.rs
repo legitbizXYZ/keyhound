@@ -2,6 +2,7 @@ pub mod archive;
 pub mod entropy;
 pub mod filter;
 pub mod git;
+pub mod mail;
 pub mod model;
 pub mod output;
 pub mod rules;

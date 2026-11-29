@@ -6,10 +6,10 @@ description = "High-speed secret, PII, and payment card scanner with in-memory a
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/legitbizxyz/keyhound"
-homepage = "https://legitbiz.xyz"
+homepage = "https://research.legitbiz.xyz"
 keywords = ["security", "secrets", "pii", "scanner", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["aur/", "PUBLISHING.md", "keyhound-baseline.json", "keyhound-report.json"]
+exclude = ["aur/", "assets/", "PUBLISHING.md", "keyhound-baseline.json", "keyhound-report.json"]
 
 [dependencies]
 anyhow = "1"
@@ -19,7 +19,6 @@ crossterm = "0.28"
 flate2 = "1"
 ignore = "0.4"
 ratatui = "0.29"
-rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

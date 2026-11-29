@@ -59,7 +59,7 @@ pub fn validate_luhn_card(raw: &str) -> bool {
         sum += v;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn matches_card_network(d: &[u8]) -> bool {
@@ -180,7 +180,7 @@ pub fn validate_us_routing(raw: &str) -> bool {
     let checksum = 3 * (digits[0] + digits[3] + digits[6])
         + 7 * (digits[1] + digits[4] + digits[7])
         + (digits[2] + digits[5] + digits[8]);
-    checksum % 10 == 0
+    checksum.is_multiple_of(10)
 }
 
 /// Filters out common placeholder/system email addresses to reduce PII noise.

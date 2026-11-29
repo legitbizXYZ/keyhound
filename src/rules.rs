@@ -57,6 +57,9 @@ pub struct CustomConfig {
     pub rules: Vec<CustomRuleToml>,
     #[serde(default)]
     pub allowlist: CustomAllowlistToml,
+    /// Secret key for HMAC fingerprints of PII / financial findings
+    /// (overridden by the `KEYHOUND_FINGERPRINT_KEY` environment variable).
+    pub fingerprint_key: Option<String>,
 }
 
 fn default_category() -> RuleCategory {
@@ -114,18 +117,52 @@ impl RuleEngine {
             specs.retain(|r| !r.is_generic);
         }
 
-        let patterns: Vec<&str> = specs.iter().map(|r| r.pattern.as_str()).collect();
-        let regex_set = RegexSet::new(&patterns).context("failed to compile RegexSet")?;
+        let mut ids = std::collections::HashSet::new();
+        for spec in &specs {
+            if !ids.insert(spec.id.as_str()) {
+                anyhow::bail!("duplicate rule id '{}'", spec.id);
+            }
+        }
+
+        let compiled_patterns: Vec<String> =
+            specs.iter().map(|r| ascii_word_boundaries(&r.pattern)).collect();
+        let regex_set = RegexSet::new(&compiled_patterns).context("failed to compile RegexSet")?;
 
         let mut rules = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let regex = Regex::new(&spec.pattern)
+        for (spec, pattern) in specs.into_iter().zip(compiled_patterns) {
+            let regex = Regex::new(&pattern)
                 .with_context(|| format!("invalid regex in rule '{}'", spec.id))?;
             rules.push(CompiledRule { spec, regex });
         }
 
         Ok(Self { regex_set, rules })
     }
+}
+
+/// Rewrites `\b` to the ASCII-only `(?-u:\b)`.
+///
+/// Unicode word boundaries cannot be evaluated by the regex crate's lazy DFA once
+/// the haystack contains non-ASCII text, which forces a fallback to the far
+/// slower PikeVM. Every token shape we detect is ASCII, so ASCII boundaries give
+/// identical results on the matches we care about.
+fn ascii_word_boundaries(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('b') => out.push_str("(?-u:\\b)"),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn load_custom_config(path: &Path) -> Result<CustomConfig> {
@@ -198,7 +235,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "gcp-api-key",
             "Google Cloud / Firebase API Key",
             Severity::High,
-            r"\b(AIza[0-9A-Za-z\-_]{35})\b",
+            r"\b(AIza[0-9A-Za-z\-_]{35})(?:[^A-Za-z0-9_\-]|$)",
             Some(3.8),
             Some(3),
         ),
@@ -206,7 +243,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "gcp-oauth-access-token",
             "Google OAuth2 Access Token",
             Severity::High,
-            r"\b(ya29\.[0-9A-Za-z\-_]{30,})\b",
+            r"\b(ya29\.[0-9A-Za-z\-_]{30,})(?:[^A-Za-z0-9_\-]|$)",
             Some(3.8),
             Some(3),
         ),
@@ -239,7 +276,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "gitlab-pat",
             "GitLab Personal Access Token",
             Severity::Critical,
-            r"\b(glpat-[A-Za-z0-9\-_]{20,})\b",
+            r"\b(glpat-[A-Za-z0-9\-_]{20,})(?:[^A-Za-z0-9_\-]|$)",
             Some(3.5),
             Some(2),
         ),
@@ -255,7 +292,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "pypi-api-token",
             "PyPI Upload API Token",
             Severity::Critical,
-            r"\b(pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,})\b",
+            r"\b(pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,})(?:[^A-Za-z0-9_\-]|$)",
             Some(4.0),
             Some(3),
         ),
@@ -263,7 +300,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "docker-pat",
             "Docker Hub Personal Access Token",
             Severity::High,
-            r"\b(dckr_pat_[A-Za-z0-9\-_]{27})\b",
+            r"\b(dckr_pat_[A-Za-z0-9\-_]{27})(?:[^A-Za-z0-9_\-]|$)",
             Some(3.5),
             Some(2),
         ),
@@ -280,7 +317,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "openai-api-key",
             "OpenAI API Key",
             Severity::Critical,
-            r"\b(sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,})\b",
+            r"\b(sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,})(?:[^A-Za-z0-9_\-]|$)",
             Some(4.0),
             Some(3),
         ),
@@ -288,7 +325,15 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "anthropic-api-key",
             "Anthropic API Key",
             Severity::Critical,
-            r"\b(sk-ant-api03-[A-Za-z0-9\-_]{80,})\b",
+            r"\b(sk-ant-api03-[A-Za-z0-9\-_]{80,})(?:[^A-Za-z0-9_\-]|$)",
+            Some(4.2),
+            Some(3),
+        ),
+        secret_rule(
+            "anthropic-admin-key",
+            "Anthropic Admin API Key",
+            Severity::Critical,
+            r"\b(sk-ant-admin01-[A-Za-z0-9\-_]{80,})(?:[^A-Za-z0-9_\-]|$)",
             Some(4.2),
             Some(3),
         ),
@@ -304,7 +349,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "slack-token",
             "Slack Bot / User / App Token",
             Severity::High,
-            r"\b(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24})\b",
+            r"\b(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24}|xox[pe]-[0-9]{10,13}-[0-9]{10,13}-[0-9]{10,13}-[a-f0-9]{32})\b",
             Some(3.5),
             Some(2),
         ),
@@ -328,7 +373,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "sendgrid-api-key",
             "SendGrid API Key",
             Severity::High,
-            r"\b(SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43})\b",
+            r"\b(SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43})(?:[^A-Za-z0-9_\-]|$)",
             Some(4.2),
             Some(3),
         ),
@@ -352,7 +397,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "telegram-bot-token",
             "Telegram Bot API Token",
             Severity::High,
-            r"\b([0-9]{8,10}:AA[A-Za-z0-9_\-]{33})\b",
+            r"\b([0-9]{8,10}:AA[A-Za-z0-9_\-]{33})(?:[^A-Za-z0-9_\-]|$)",
             Some(3.8),
             Some(3),
         ),
@@ -377,7 +422,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             "jwt-token",
             "JSON Web Token (JWT)",
             Severity::Medium,
-            r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{16,})\b",
+            r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{16,})(?:[^A-Za-z0-9_\-]|$)",
             Some(4.2),
             Some(3),
         ),
@@ -522,4 +567,42 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             validator: Some(ValidatorKind::Email),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids_for(engine: &RuleEngine, line: &str) -> Vec<String> {
+        let cfg = crate::scanner::ScanConfig::default();
+        let mut out = Vec::new();
+        crate::scanner::scan_line(line, 1, "t", None, engine, &cfg, &mut out);
+        out.into_iter().map(|f| f.rule_id).collect()
+    }
+
+    #[test]
+    fn test_token_ending_in_dash_is_detected() {
+        let engine = RuleEngine::build(false, vec![]).unwrap();
+        let key = format!("{}{}", "AIza", "Sy9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2m-");
+        assert_eq!(ids_for(&engine, &format!("k = \"{key}\"")), vec!["gcp-api-key"]);
+    }
+
+    #[test]
+    fn test_anthropic_key_not_double_reported_as_openai() {
+        let engine = RuleEngine::build(false, vec![]).unwrap();
+        let key = format!("{}{}", "sk-ant-api03-", "Zx9Kp2Lm7Qr4Tv8Wz1Bn5Cd3Fg6Hj0Kl2Mn4Pq".repeat(3)); // gitleaks:allow (test fixture)
+        assert_eq!(ids_for(&engine, &format!("K={key}")), vec!["anthropic-api-key"]);
+    }
+
+    #[test]
+    fn test_ascii_word_boundaries() {
+        assert_eq!(ascii_word_boundaries(r"\b(a\\b)\b"), r"(?-u:\b)(a\\b)(?-u:\b)");
+        assert_eq!(ascii_word_boundaries(r"\d+\s"), r"\d+\s");
+    }
+
+    #[test]
+    fn test_duplicate_rule_id_rejected() {
+        let dup = builtin_secret_rules().remove(0);
+        assert!(RuleEngine::build(true, vec![dup]).is_err());
+    }
 }

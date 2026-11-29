@@ -93,6 +93,36 @@ pub fn is_likely_binary(bytes: &[u8]) -> bool {
     bytes[..sample_len].contains(&0)
 }
 
+/// Decodes file bytes to text. Handles UTF-8 (with or without BOM) and UTF-16
+/// LE/BE with a BOM (common for Windows-generated `.ps1`, `.reg`, `.config`).
+/// Returns `None` for binary content.
+pub fn decode_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    let utf16 = |body: &[u8], le: bool| -> String {
+        let units = body.chunks_exact(2).map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        });
+        char::decode_utf16(units)
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => Some(utf16(rest, true).into()),
+        [0xFE, 0xFF, rest @ ..] => Some(utf16(rest, false).into()),
+        _ => {
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            if is_likely_binary(body) {
+                None
+            } else {
+                Some(String::from_utf8_lossy(body))
+            }
+        }
+    }
+}
+
 /// Checks if the line contains an inline suppression directive.
 pub fn has_inline_ignore(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
@@ -177,6 +207,17 @@ mod tests {
         assert!(is_likely_placeholder("AKIAIOSFODNN7EXAMPLE"));
         assert!(is_likely_placeholder("aaaaaaaaaaaaaaaaaaaa"));
         assert!(!is_likely_placeholder("ghp_9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ"));
+    }
+
+    #[test]
+    fn test_decode_text_utf16() {
+        let mut le = vec![0xFF, 0xFE];
+        le.extend("k=v\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(decode_text(&le).unwrap(), "k=v\n");
+        let mut be = vec![0xFE, 0xFF];
+        be.extend("k=v".encode_utf16().flat_map(|u| u.to_be_bytes()));
+        assert_eq!(decode_text(&be).unwrap(), "k=v");
+        assert!(decode_text(b"\x00\x01\x02").is_none());
     }
 
     #[test]
