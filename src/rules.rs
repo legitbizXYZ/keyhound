@@ -270,26 +270,23 @@ pub fn secret_rule_wb(
     }
 }
 
-/// Regex for a MetaMask vault: `data`, `iv`, `salt` base64 string fields, in any order.
+/// Regex for a MetaMask vault: `data` then `iv`/`salt` (either order) base64 string fields, with a
+/// bounded gap between them (modern vaults insert `"keyMetadata":{...}`). Only the opening
+/// `{` is captured, so the finding never carries vault bytes.
 fn metamask_vault_pattern() -> String {
     let field = |k: &str, min: u32| {
         format!(r#"\\?"{k}\\?"\s*:\s*\\?"[A-Za-z0-9+/=]{{{min},}}\\?""#)
     };
     let (d, i, s) = (field("data", 24), field("iv", 16), field("salt", 16));
-    let sep = r"\s*,\s*";
-    let perms = [
-        [&d, &i, &s],
-        [&d, &s, &i],
-        [&i, &d, &s],
-        [&i, &s, &d],
-        [&s, &d, &i],
-        [&s, &i, &d],
-    ];
+    let sep = r".{0,300}?";
+    // "data" leads in real vaults; iv/salt may follow in either order (kept small: the
+    // regex-set size limit is easy to hit with bounded gaps).
+    let perms = [[&d, &i, &s], [&d, &s, &i]];
     let alts: Vec<String> = perms
         .iter()
         .map(|p| p.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(sep))
         .collect();
-    format!(r"(\{{\s*(?:{}))", alts.join("|"))
+    format!(r"(?s)(\{{)\s*(?:{})", alts.join("|"))
 }
 
 pub fn builtin_secret_rules() -> Vec<RuleSpec> {

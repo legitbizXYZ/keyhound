@@ -757,3 +757,53 @@ fn test_wallet_rules_ignore_ordinary_json() {
     assert_eq!(pwx_hits(dir.path(), "eth-keystore-json"), 0);
     assert_eq!(pwx_hits(dir.path(), "metamask-vault"), 0);
 }
+
+#[test]
+fn test_metamask_vault_with_key_metadata() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"{"data":"Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4","iv":"YWJjZGVmZ2hpamtsbW5vcA==","keyMetadata":{"algorithm":"PBKDF2","params":{"iterations":600000}},"salt":"c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0c2E="}"#;
+    fs::write(dir.path().join("vault.json"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "metamask-vault"), 1);
+}
+
+#[test]
+fn test_wallet_rules_near_misses_do_not_fire() {
+    let dir = TempDir::new().unwrap();
+    // crypto + hex ciphertext but no kdf / kdf "none"
+    fs::write(dir.path().join("a.json"), r#"{"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e1","kdf":"none"}}"#).unwrap();
+    fs::write(dir.path().join("b.json"), r#"{"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e1","mac":"abcd"}}"#).unwrap();
+    // valid-length data/iv/salt but far apart (not a vault)
+    let filler = "x".repeat(2000);
+    let far = format!(
+        r#"{{"data":"Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4","note":"{filler}","iv":"YWJjZGVmZ2hpamtsbW5vcA==","note2":"{filler}","salt":"c2FsdHNhbHRzYWx0c2FsdHNhbHRz"}}"#
+    );
+    fs::write(dir.path().join("c.json"), far).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "eth-keystore-json"), 0);
+    assert_eq!(pwx_hits(dir.path(), "metamask-vault"), 0);
+}
+
+#[test]
+fn test_wallet_rules_do_not_leak_payloads() {
+    let eth = r#"{"version":3,"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46","kdf":"scrypt","mac":"517ead924a9d0dc3124507e3393d175ce3ff7c1e96529c6c555ce9e51205e9b2"}}"#;
+    let mm = r#"{"data":"Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4","iv":"YWJjZGVmZ2hpamtsbW5vcA==","keyMetadata":{"algorithm":"PBKDF2"},"salt":"c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0c2E="}"#;
+    for (file, body, rule, payloads) in [
+        ("k.json", eth, "eth-keystore-json", vec!["5318b4d5", "517ead92", "scrypt"]),
+        ("v.json", mm, "metamask-vault", vec!["Zm9vYmFy", "YWJjZGVm", "c2FsdHNh", "PBKDF2"]),
+    ] {
+        for redact in [true, false] {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join(file), body).unwrap();
+            let engine = RuleEngine::build(true, vec![]).unwrap();
+            let cfg = ScanConfig { redact, ..ScanConfig::default() };
+            let report = scan_path(dir.path(), &engine, &cfg).unwrap();
+            let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == rule).collect();
+            assert_eq!(hits.len(), 1, "{rule} redact={redact}");
+            let f = hits[0];
+            for p in &payloads {
+                assert!(!f.line_preview.contains(p), "{rule} redact={redact} preview: {}", f.line_preview);
+                assert!(!f.secret.contains(p), "{rule} redact={redact} secret: {}", f.secret);
+                assert!(!f.raw_secret.contains(p), "{rule} redact={redact} raw: {}", f.raw_secret);
+            }
+        }
+    }
+}
