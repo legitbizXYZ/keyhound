@@ -445,8 +445,13 @@ fn scan_whole_buffer(
         }
         // Preview from the normalized text: `c.secret` is the normalized form, so
         // redaction only works if the preview contains that exact form.
-        let from = floor_char_boundary(&norm, c.start.saturating_sub(PREVIEW_CONTEXT));
-        let mut to = (c.end + PREVIEW_CONTEXT).min(norm.len());
+        let ctx = if engine.rules[c.rule_idx].spec.preview_match_only {
+            0
+        } else {
+            PREVIEW_CONTEXT
+        };
+        let from = floor_char_boundary(&norm, c.start.saturating_sub(ctx));
+        let mut to = (c.end + ctx).min(norm.len());
         while !norm.is_char_boundary(to) {
             to += 1;
         }
@@ -719,6 +724,7 @@ mod tests {
             min_char_classes: None,
             validator: None,
             scan_mode: mode,
+            preview_match_only: false,
         };
         RuleEngine::build_with_options(
             crate::rules::RuleBuildOptions {

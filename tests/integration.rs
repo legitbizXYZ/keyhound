@@ -675,3 +675,36 @@ fn test_password_export_not_flagged_for_prose() {
     assert_eq!(pwx_hits(dir.path(), "password-export-csv"), 0);
     assert_eq!(pwx_hits(dir.path(), "password-export-json"), 0);
 }
+
+#[test]
+fn test_password_export_does_not_leak_passwords_in_preview_or_secret() {
+    use keyhound::model::{RuleCategory, Severity};
+    let csv = "name,url,username,password,note\n\
+        example,https://example.com/,alice,hunter2pass,\n\
+        bank,https://bank.example/,alice,Tr0ub4dor&3,\n";
+    let json = r#"{"encrypted": false, "folders": [], "items": [
+    {"id": "1", "name": "a", "login": {"username": "alice", "password": "hunter2pass", "totp": null}},
+    {"id": "2", "name": "b", "login": {"username": "bob", "password": "Tr0ub4dor&3", "totp": null}}]}"#;
+    for (file, body, rule) in [
+        ("export.csv", csv, "password-export-csv"),
+        ("export.json", json, "password-export-json"),
+    ] {
+        for redact in [true, false] {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join(file), body).unwrap();
+            let engine = RuleEngine::build(true, vec![]).unwrap();
+            let cfg = ScanConfig { redact, ..ScanConfig::default() };
+            let report = scan_path(dir.path(), &engine, &cfg).unwrap();
+            let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == rule).collect();
+            assert_eq!(hits.len(), 1, "{rule} redact={redact}");
+            let f = hits[0];
+            assert_eq!(f.severity, Severity::Critical);
+            assert_eq!(f.category, RuleCategory::Secret);
+            for pw in ["hunter2pass", "Tr0ub4dor&3", "bob", "alice"] {
+                assert!(!f.line_preview.contains(pw), "{rule} redact={redact} preview: {}", f.line_preview);
+                assert!(!f.secret.contains(pw), "{rule} redact={redact} secret: {}", f.secret);
+                assert!(!f.raw_secret.contains(pw), "{rule} redact={redact} raw: {}", f.raw_secret);
+            }
+        }
+    }
+}

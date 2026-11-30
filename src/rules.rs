@@ -36,6 +36,9 @@ pub struct RuleSpec {
     pub validator: Option<ValidatorKind>,
     /// Per-line (default) or whole-buffer matching.
     pub scan_mode: ScanMode,
+    /// Signature (flag-the-file) rule: whole-buffer preview is the matched span only,
+    /// never surrounding raw context (which could contain real credentials).
+    pub preview_match_only: bool,
 }
 
 pub struct CompiledRule {
@@ -99,6 +102,10 @@ pub struct CustomRuleToml {
     pub validator: Option<ValidatorKind>,
     #[serde(default)]
     pub scan_mode: ScanMode,
+    /// Signature (flag-the-file) rule: whole-buffer preview is the matched span only,
+    /// never surrounding raw context (which could contain real credentials).
+    #[serde(default)]
+    pub preview_match_only: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -212,6 +219,7 @@ impl From<CustomRuleToml> for RuleSpec {
             min_char_classes: r.min_char_classes,
             validator: r.validator,
             scan_mode: r.scan_mode,
+            preview_match_only: r.preview_match_only,
         }
     }
 }
@@ -236,6 +244,7 @@ fn secret_rule(
         min_char_classes,
         validator: None,
         scan_mode: ScanMode::PerLine,
+        preview_match_only: false,
     }
 }
 
@@ -465,22 +474,28 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             )
         },
         // --- Plaintext password-manager exports (flag the file, one finding per file) ---
-        secret_rule_wb(
+        RuleSpec {
+            preview_match_only: true,
+            ..secret_rule_wb(
             "password-export-csv",
             "Plaintext Password Export (browser/manager CSV with credential columns)",
             Severity::Critical,
             r"(?i)\b(name,url,username,password(?:,[A-Za-z_]+)*)\b",
             None,
             None,
-        ),
-        secret_rule_wb(
+        )
+        },
+        RuleSpec {
+            preview_match_only: true,
+            ..secret_rule_wb(
             "password-export-json",
             "Plaintext Password Export (password-manager JSON with login credentials)",
             Severity::Critical,
-            r#"(?s)"items"\s*:\s*\[.{0,4000}?("login"\s*:\s*\{.{0,1500}?"password"\s*:)"#,
+            r#"(?s)("items"\s*:\s*\[)(?:.{0,4000}?"login"\s*:\s*\{.{0,1500}?"password"\s*:)"#,
             None,
             None,
-        ),
+        )
+        },
         // --- TOTP / 2FA ---
         RuleSpec {
             validator: Some(ValidatorKind::Base32Secret),
@@ -549,6 +564,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
         min_char_classes: Some(3),
         validator: None,
         scan_mode: ScanMode::PerLine,
+        preview_match_only: false,
     });
 
     rules
@@ -570,6 +586,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::LuhnCard),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "iban-account-number".into(),
@@ -583,6 +600,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::Iban),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "us-bank-routing-number".into(),
@@ -596,6 +614,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::UsRouting),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         // --- Personally Identifiable Information (PII) ---
         RuleSpec {
@@ -610,6 +629,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::UsSsn),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "us-ssn-contextual".into(),
@@ -623,6 +643,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::UsSsn),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "us-passport-number".into(),
@@ -636,6 +657,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: None,
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "date-of-birth".into(),
@@ -649,6 +671,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: None,
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "phone-number".into(),
@@ -662,6 +685,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::Phone),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
         RuleSpec {
             id: "email-address".into(),
@@ -675,6 +699,7 @@ pub fn builtin_pii_and_financial_rules() -> Vec<RuleSpec> {
             min_char_classes: None,
             validator: Some(ValidatorKind::Email),
             scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
         },
     ]
 }
