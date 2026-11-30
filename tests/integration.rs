@@ -595,3 +595,15 @@ fn test_bip39_embedded_in_long_run_redact_off() {
     assert!(hits[0].raw_secret.split(' ').count() < 39);
     assert_eq!(hits[0].secret, hits[0].raw_secret);
 }
+
+#[test]
+fn test_otpauth_totp_uri() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&issuer=Acme\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "otpauth://totp/Acme:alice?issuer=Acme\n").unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "otpauth-totp-uri").collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert!(hits[0].path.ends_with("a.txt"), "{}", hits[0].path);
+}

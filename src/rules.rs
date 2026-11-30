@@ -464,6 +464,18 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
                 None,
             )
         },
+        // --- TOTP / 2FA ---
+        RuleSpec {
+            validator: Some(ValidatorKind::Base32Secret),
+            ..secret_rule(
+                "otpauth-totp-uri",
+                "otpauth:// TOTP/HOTP Secret",
+                Severity::High,
+                r#"\botpauth://[^\s"'<>]*?[?&]secret=([A-Za-z0-9=]+)"#,
+                None,
+                None,
+            )
+        },
         // --- Cryptographic Keys, Auth & Databases ---
         secret_rule(
             "private-key-pem",

@@ -10,6 +10,7 @@ pub enum ValidatorKind {
     Email,
     Phone,
     Bip39Mnemonic,
+    Base32Secret,
 }
 
 pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
@@ -21,7 +22,20 @@ pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
         ValidatorKind::Email => validate_email(candidate),
         ValidatorKind::Phone => validate_phone(candidate),
         ValidatorKind::Bip39Mnemonic => validate_bip39(candidate),
+        ValidatorKind::Base32Secret => validate_base32(candidate),
     }
+}
+
+/// RFC 4648 base32 (A-Z, 2-7, case-insensitive, optional trailing `=` padding) with
+/// at least 16 payload chars (>= 80 bits, the TOTP minimum).
+pub fn validate_base32(raw: &str) -> bool {
+    let payload = raw.trim_end_matches('=');
+    if payload.len() < 16 {
+        return false;
+    }
+    payload
+        .bytes()
+        .all(|b| b.is_ascii_alphabetic() || (b'2'..=b'7').contains(&b))
 }
 
 /// Strips spaces and hyphens and verifies Luhn mod-10 checksum + known card network IIN/length.
@@ -423,5 +437,20 @@ mod tests {
         let spans = find_bip39(&t24);
         assert_eq!(spans, vec![(0, t24.len())]);
         assert!(find_bip39("seed phrase and some other ordinary words here for a while ok").is_empty());
+    }
+
+    #[test]
+    fn test_validate_base32() {
+        assert!(validate_base32("JBSWY3DPEHPK3PXP"));
+        assert!(validate_base32("jbswy3dpehpk3pxp"));
+        assert!(validate_base32("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP===="));
+        assert!(!validate_base32("JBSWY3DPEHPK3PX0"));
+        assert!(!validate_base32("JBSWY3DPEHPK3PX1"));
+        assert!(!validate_base32("JBSWY3DPEHPK3PX8"));
+        assert!(!validate_base32("JBSWY3DPEHPK3PX9"));
+        assert!(!validate_base32("JBSWY3DP=EHPK3PXP"));
+        assert!(!validate_base32("JBSWY3DPEHPK3PX-"));
+        assert!(!validate_base32("JBSWY3DPEHPK"));
+        assert!(!validate_base32("JBSWY3DPEHPK3P=="));
     }
 }
