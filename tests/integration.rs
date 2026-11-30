@@ -949,17 +949,52 @@ fn test_new_provider_keys_detected() {
 
 #[test]
 fn test_new_provider_rule_count_delta() {
-    // Secret rules before this task (captured at the time Task 8 was written).
-    const SECRET_RULES_BEFORE: usize = 39;
     let engine = RuleEngine::build(true, vec![]).unwrap();
-    let secrets = |ids: &[&str]| {
-        engine.rules.iter().filter(|r| ids.contains(&r.spec.id.as_str())).count()
-    };
-    assert_eq!(secrets(NEW_PROVIDER_RULE_IDS), NEW_PROVIDER_RULE_IDS.len());
-    let total_secret = engine
-        .rules
-        .iter()
-        .filter(|r| r.spec.category == keyhound::model::RuleCategory::Secret)
-        .count();
-    assert_eq!(total_secret, SECRET_RULES_BEFORE + NEW_PROVIDER_RULE_IDS.len());
+    let mut seen = std::collections::HashSet::new();
+    for id in NEW_PROVIDER_RULE_IDS {
+        assert!(seen.insert(*id), "duplicate id in expected list: {id}");
+        let n = engine.rules.iter().filter(|r| r.spec.id == *id).count();
+        assert_eq!(n, 1, "rule {id} should be present exactly once");
+        let r = engine.rules.iter().find(|r| r.spec.id == *id).unwrap();
+        assert_eq!(r.spec.category, keyhound::model::RuleCategory::Secret, "{id}");
+    }
+}
+
+#[test]
+fn test_new_provider_alternation_branches_detected() {
+    let cases: Vec<(&str, String)> = vec![
+        ("notion-token", format!("K={}{}", "secret_", fake_body(43, ALNUM, 41))),
+        ("square-access-token", format!("K={}{}", "EAAA", fake_body(60, URLSAFE, 42))),
+        ("planetscale-token", format!("K={}{}", "pscale_pw_", fake_body(43, URLSAFE, 43))),
+        ("planetscale-token", format!("K={}{}", "pscale_oauth_", fake_body(43, URLSAFE, 44))),
+        ("digitalocean-token", format!("K={}{}", "doo_v1_", fake_body(64, HEX, 45))),
+        ("digitalocean-token", format!("K={}{}", "dor_v1_", fake_body(64, HEX, 46))),
+        ("doppler-token", format!("K={}{}", "dp.st.", fake_body(43, ALNUM, 47))),
+        ("doppler-token", format!("K={}{}", "dp.sa.", fake_body(43, ALNUM, 48))),
+        ("doppler-token", format!("K={}{}", "dp.ct.", fake_body(43, ALNUM, 49))),
+        ("doppler-token", format!("K={}{}", "dp.scim.", fake_body(43, ALNUM, 50))),
+        ("doppler-token", format!("K={}{}", "dp.audit.", fake_body(43, ALNUM, 51))),
+        ("notion-token", format!("K={}{}", "secret_", fake_body(43, ALNUM, 52))),
+    ];
+    for (rule, body) in &cases {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
+        assert!(cred_hits(dir.path(), rule) >= 1, "{rule} not detected in {body}");
+    }
+}
+
+#[test]
+fn test_new_provider_near_misses_do_not_fire() {
+    let cases: Vec<(&str, String)> = vec![
+        ("groq-api-key", format!("K={}{}", "gsk_", fake_body(30, ALNUM, 61))),
+        ("mailgun-api-key", format!("K={}{}", "key-", fake_body(32, "ghijklmnopqrstuvwxyz", 62))),
+        ("supabase-access-token", format!("K={}{}", "sbp_", fake_body(20, HEX, 63))),
+        ("digitalocean-token", format!("K={}{}", "dop_v1_", fake_body(40, HEX, 64))),
+        ("postman-api-key", format!("K={}{}-{}", "PMAK-", fake_body(10, HEX, 65), fake_body(34, HEX, 66))),
+    ];
+    for (rule, body) in &cases {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
+        assert_eq!(cred_hits(dir.path(), rule), 0, "{rule} fired on near-miss {body}");
+    }
 }

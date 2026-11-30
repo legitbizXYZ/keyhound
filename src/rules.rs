@@ -151,10 +151,12 @@ impl RuleEngine {
 
         let compiled_patterns: Vec<String> =
             specs.iter().map(|r| ascii_word_boundaries(&r.pattern)).collect();
-        // The default 10 MiB compiled-size cap is exhausted by the ~70 provider rules plus the
-        // bounded-gap whole-buffer rules; raise it (memory only, patterns stay simple).
+        // Measured compiled size of the full builtin set is ~10.3 MiB (just over the 10 MiB
+        // default; bisected 10260 KiB fails, 10400 KiB passes), so cap at 32 MiB (>= 2x, pow2).
+        // Per-rule `Regex::new` below intentionally keeps the default 10 MiB cap so a single
+        // oversized rule fails loudly by name.
         let regex_set = RegexSetBuilder::new(&compiled_patterns)
-            .size_limit(64 * 1024 * 1024)
+            .size_limit(32 * 1024 * 1024)
             .build()
             .context("failed to compile RegexSet")?;
 
