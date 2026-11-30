@@ -580,7 +580,8 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             Some(2),
         ),
         // --- Credential dotfiles ---
-        secret_rule(
+        // Whole-buffer so the common multi-line layout (machine/login/password on separate lines) matches.
+        secret_rule_wb(
             "netrc-password",
             ".netrc Machine Password",
             Severity::High,
@@ -604,6 +605,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             Some(3.0),
             Some(2),
         ),
+        // Limits: 800-char gap, `type` must precede `private_key`, PKCS#8 header only (no RSA header).
         // Service-account key: "type": "service_account" followed (bounded) by a PEM
         // "private_key". Only the type signature is captured so key bytes never leak.
         RuleSpec {

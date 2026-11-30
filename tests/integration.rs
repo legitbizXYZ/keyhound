@@ -864,3 +864,13 @@ fn test_gcp_service_account_json() {
         }
     }
 }
+
+#[test]
+fn test_netrc_multiline_layout() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join(".netrc"), "machine api.example.com\n  login bob\n  password s3cr3tT0ken99\n").unwrap(); // gitleaks:allow (test fixture)
+    assert_eq!(cred_hits(dir.path(), "netrc-password"), 1);
+    let one = TempDir::new().unwrap();
+    fs::write(one.path().join(".netrc"), "machine api.example.com login bob password s3cr3tT0ken99\n").unwrap(); // gitleaks:allow (test fixture)
+    assert_eq!(cred_hits(one.path(), "netrc-password"), 1);
+}
