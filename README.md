@@ -154,17 +154,25 @@ the AUR `PKGBUILD` lives in [`aur/`](aur/PKGBUILD).
 
 ## what it detects
 
-37 built-in rules. run `keyhound rules --pii` for the full table with severities and entropy floors.
+79 built-in rules (66 secret, 3 financial, 6 PII; the financial and PII ones need `--pii`). run `keyhound rules --pii` for the full table with severities and entropy floors.
 
 | category | rules |
 | :--- | :--- |
-| **cloud** | AWS access key id + secret, GCP API key + OAuth token, Azure storage connection string |
-| **code hosting / registries** | GitHub classic + fine-grained PAT, GitLab PAT, npm, PyPI, Docker Hub, Hugging Face |
-| **AI** | OpenAI, Anthropic API + admin keys |
-| **SaaS** | Stripe live/restricted, Slack token + webhook, Discord webhook, SendGrid, Twilio, Shopify, Telegram bot |
-| **generic** | PEM private keys, DB connection URIs with credentials, JWTs, hardcoded `Bearer` headers, high-entropy assignments |
+| **cloud** | AWS access key id + secret, GCP API key + OAuth token, Azure storage connection string, Google service-account JSON, DigitalOcean, Cloudflare API token + Origin CA key, Fly.io, Heroku, Supabase, PlanetScale, Databricks |
+| **code hosting / registries** | GitHub classic + fine-grained PAT, GitLab PAT, npm, PyPI, Docker Hub, Hugging Face, Netlify, Vercel Blob |
+| **AI** | OpenAI, Anthropic API + admin keys, Groq, xAI, Replicate, Perplexity |
+| **SaaS / dev tools** | Stripe live/restricted, Square, Slack token + webhook, Discord webhook, SendGrid, Mailgun, Mailchimp, Twilio, Shopify, Telegram bot, Sentry DSN, Linear, Notion, Datadog API + app keys, New Relic, Postman, Figma, Airtable |
+| **infra / secrets management** | Terraform Cloud, Pulumi, 1Password service account, Doppler |
+| **crypto wallets** | BIP-39 seed phrases, Ethereum keystore JSON, MetaMask vault |
+| **2FA** | `otpauth://` TOTP/HOTP secrets |
+| **SSH / keys** | PEM private keys, PuTTY private key files |
+| **password manager exports** | plaintext browser/manager CSV and JSON exports with credential columns |
+| **credential dotfiles** | `.netrc` passwords, `.git-credentials` URLs, `.npmrc` auth tokens |
+| **generic** | DB connection URIs with credentials, JWTs, hardcoded `Bearer` headers, high-entropy assignments |
 | **financial** (`--pii`) | card numbers (Luhn), IBAN (mod-97), US ABA routing (checksum) |
 | **PII** (`--pii`) | US SSN (SSA-validated + contextual), passport, date of birth, phone, email |
+
+the seed phrase, 2FA, wallet, password-export, and dotfile rules are secret-category, so a plain `keyhound scan` finds them without `--pii`.
 
 `--only-pii` drops the secret rules entirely, for auditing data exports, logs, and support dumps.
 
