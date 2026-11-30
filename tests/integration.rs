@@ -607,3 +607,27 @@ fn test_otpauth_totp_uri() {
     assert_eq!(hits.len(), 1, "{:?}", report.findings);
     assert!(hits[0].path.ends_with("a.txt"), "{}", hits[0].path);
 }
+
+#[test]
+fn test_putty_private_key_header_and_openssh_pem_no_regression() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("id.ppk"),
+        "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nComment: eddsa-key\nPublic-Lines: 2\nAAAA\nPrivate-Lines: 1\nAAAA\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("id_ed25519"),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    let putty: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "putty-private-key").collect();
+    assert_eq!(putty.len(), 1, "{:?}", report.findings);
+    assert!(putty[0].path.ends_with("id.ppk"));
+    assert_eq!(putty[0].severity, Severity::High);
+    let pem: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "private-key-pem").collect();
+    assert_eq!(pem.len(), 1, "{:?}", report.findings);
+    assert!(pem[0].path.ends_with("id_ed25519"));
+}

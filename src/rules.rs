@@ -486,6 +486,14 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             None,
         ),
         secret_rule(
+            "putty-private-key",
+            "PuTTY Private Key File",
+            Severity::High,
+            r"(PuTTY-User-Key-File-[23]:)",
+            None,
+            None,
+        ),
+        secret_rule(
             "database-connection-uri",
             "Database Connection String with Embedded Credentials",
             Severity::High,
