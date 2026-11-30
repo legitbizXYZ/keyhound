@@ -807,3 +807,60 @@ fn test_wallet_rules_do_not_leak_payloads() {
         }
     }
 }
+
+fn cred_hits(dir: &std::path::Path, rule: &str) -> usize {
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir, &engine, &ScanConfig::default()).unwrap();
+    report.findings.iter().filter(|f| f.rule_id == rule).count()
+}
+
+#[test]
+fn test_credential_dotfiles_detected() {
+    for (file, body, rule) in [
+        (".netrc", "machine api.example.com login bob password s3cr3tT0ken99\n", "netrc-password"),
+        (".git-credentials", "https://bob:ghp_Kd83jFh29sLq0Zx7VnB4mTy1RcWe5uA@github.com\n", "git-credentials-url"),
+        (".npmrc", "//registry.npmjs.org/:_authToken=npm_aBcD3fGh1JkLm9NoPqRs7TuVwXy5Z\n", "npmrc-authtoken"), // gitleaks:allow (test fixture)
+    ] {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(file), body).unwrap();
+        assert_eq!(cred_hits(dir.path(), rule), 1, "{rule}");
+    }
+}
+
+#[test]
+fn test_credential_dotfiles_near_misses() {
+    let dir = TempDir::new().unwrap();
+    let body = "visit https://example.com/path and https://github.com/user/repo\n\
+        see https://user@host.com and https://u:pw@h.com\n\
+        //registry.npmjs.org/:_authToken=${NPM_TOKEN}\n\
+        machine foo login bar\n\
+        just some {\"type\": \"user\", \"private_key\": \"none\"} json\n";
+    fs::write(dir.path().join("notes.txt"), body).unwrap();
+    for r in ["netrc-password", "git-credentials-url", "npmrc-authtoken", "gcp-service-account-json"] {
+        assert_eq!(cred_hits(dir.path(), r), 0, "{r}");
+    }
+}
+
+#[test]
+fn test_gcp_service_account_json() {
+    let body = "{\"type\":\"service_account\",\"project_id\":\"p\",\"private_key_id\":\"abc\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nMIIabcDEFsecretbody\\n-----END PRIVATE KEY-----\\n\",\"client_email\":\"x@y.iam.gserviceaccount.com\"}"; // gitleaks:allow (test fixture)
+    let pretty = "{\n  \"type\": \"service_account\",\n  \"project_id\": \"p\",\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nMIIabcDEFsecretbody\\n-----END PRIVATE KEY-----\\n\",\n  \"client_email\": \"x@y\"\n}\n"; // gitleaks:allow (test fixture)
+    for b in [body, pretty] {
+        for redact in [true, false] {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("sa.json"), b).unwrap();
+            let engine = RuleEngine::build(true, vec![]).unwrap();
+            let cfg = ScanConfig { redact, ..ScanConfig::default() };
+            let report = scan_path(dir.path(), &engine, &cfg).unwrap();
+            let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "gcp-service-account-json").collect();
+            assert_eq!(hits.len(), 1, "redact={redact}");
+            let f = hits[0];
+            assert_eq!(f.severity, Severity::Critical);
+            for p in ["MIIabc", "secretbody"] {
+                assert!(!f.line_preview.contains(p), "preview: {}", f.line_preview);
+                assert!(!f.secret.contains(p), "secret: {}", f.secret);
+                assert!(!f.raw_secret.contains(p), "raw: {}", f.raw_secret);
+            }
+        }
+    }
+}

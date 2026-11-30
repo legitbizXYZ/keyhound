@@ -579,6 +579,44 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             Some(3.2),
             Some(2),
         ),
+        // --- Credential dotfiles ---
+        secret_rule(
+            "netrc-password",
+            ".netrc Machine Password",
+            Severity::High,
+            r"(?i)\bmachine\s+\S+\s+login\s+\S+\s+password\s+(\S{6,})",
+            Some(2.5),
+            Some(2),
+        ),
+        secret_rule(
+            "git-credentials-url",
+            "Git Credentials URL with Embedded Token/Password",
+            Severity::High,
+            r#"\bhttps?://[^/\s:@'"]+:([^/\s@'"]{6,})@[A-Za-z0-9][A-Za-z0-9.\-]*"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "npmrc-authtoken",
+            ".npmrc Registry Auth Token",
+            Severity::High,
+            r"//[^\s/]+/\S*:_authToken=([A-Za-z0-9_\-.=+/]{10,})",
+            Some(3.0),
+            Some(2),
+        ),
+        // Service-account key: "type": "service_account" followed (bounded) by a PEM
+        // "private_key". Only the type signature is captured so key bytes never leak.
+        RuleSpec {
+            preview_match_only: true,
+            ..secret_rule_wb(
+                "gcp-service-account-json",
+                "Google Cloud Service Account Key (JSON)",
+                Severity::Critical,
+                r#"(?s)("type"\s*:\s*"service_account")(?:.{0,800}?"private_key"\s*:\s*"-----BEGIN PRIVATE KEY-----)"#,
+                None,
+                None,
+            )
+        },
         secret_rule(
             "jwt-token",
             "JSON Web Token (JWT)",
