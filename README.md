@@ -154,7 +154,7 @@ the AUR `PKGBUILD` lives in [`aur/`](aur/PKGBUILD).
 
 ## what it detects
 
-79 built-in rules (66 secret, 3 financial, 6 PII; the financial and PII ones need `--pii`). run `keyhound rules --pii` for the full table with severities and entropy floors.
+79 built-in rules (70 secret, 3 financial, 6 PII; the financial and PII ones need `--pii`). run `keyhound rules --pii` for the full table with severities and entropy floors.
 
 | category | rules |
 | :--- | :--- |
