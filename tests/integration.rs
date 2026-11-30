@@ -874,3 +874,92 @@ fn test_netrc_multiline_layout() {
     fs::write(one.path().join(".netrc"), "machine api.example.com login bob password s3cr3tT0ken99\n").unwrap(); // gitleaks:allow (test fixture)
     assert_eq!(cred_hits(one.path(), "netrc-password"), 1);
 }
+
+/// Deterministic fake token body: pseudo-random chars from `alphabet` (obviously synthetic).
+fn fake_body(n: usize, alphabet: &str, seed: u64) -> String {
+    let chars: Vec<char> = alphabet.chars().collect();
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            chars[((s >> 33) as usize) % chars.len()]
+        })
+        .collect()
+}
+
+const ALNUM: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const HEX: &str = "0123456789abcdef";
+const UPNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const URLSAFE: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+
+const NEW_PROVIDER_RULE_IDS: &[&str] = &[
+    "sentry-dsn", "linear-api-key", "notion-token", "vercel-blob-token", "netlify-pat",
+    "cloudflare-origin-ca-key", "cloudflare-api-token", "datadog-api-key", "datadog-app-key",
+    "newrelic-user-key", "supabase-access-token", "planetscale-token", "flyio-access-token",
+    "digitalocean-token", "heroku-api-key", "mailgun-api-key", "mailchimp-api-key",
+    "square-access-token", "square-oauth-secret", "groq-api-key", "xai-api-key",
+    "replicate-api-token", "perplexity-api-key", "postman-api-key", "figma-pat",
+    "airtable-pat", "terraform-cloud-token", "onepassword-service-account", "doppler-token",
+    "databricks-token", "pulumi-access-token",
+];
+
+#[test]
+fn test_new_provider_keys_detected() {
+    let cases: Vec<(&str, String)> = vec![
+        ("sentry-dsn", format!("SENTRY_DSN=https://{}@o123456.ingest.sentry.io/4501234567", fake_body(32, HEX, 1))),
+        ("linear-api-key", format!("LINEAR={}{}", "lin_api_", fake_body(40, ALNUM, 2))),
+        ("notion-token", format!("NOTION={}{}", "ntn_", fake_body(46, ALNUM, 3))),
+        ("vercel-blob-token", format!("T={}{}_{}", "vercel_blob_rw_", fake_body(16, ALNUM, 4), fake_body(30, ALNUM, 5))),
+        ("netlify-pat", format!("T={}{}", "nfp_", fake_body(36, ALNUM, 6))),
+        ("cloudflare-origin-ca-key", format!("K={}{}-{}", "v1.0-", fake_body(24, HEX, 7), fake_body(146, HEX, 8))),
+        ("cloudflare-api-token", format!("CLOUDFLARE_API_TOKEN={}", fake_body(40, URLSAFE, 9))),
+        ("datadog-api-key", format!("DD_API_KEY={}", fake_body(32, HEX, 10))),
+        ("datadog-app-key", format!("DD_APP_KEY={}", fake_body(40, HEX, 11))),
+        ("newrelic-user-key", format!("K={}{}", "NRAK-", fake_body(27, UPNUM, 12))),
+        ("supabase-access-token", format!("K={}{}", "sbp_", fake_body(40, HEX, 13))),
+        ("planetscale-token", format!("K={}{}", "pscale_tkn_", fake_body(43, URLSAFE, 14))),
+        ("flyio-access-token", format!("K={}{}", "fo1_", fake_body(43, URLSAFE, 15))),
+        ("digitalocean-token", format!("K={}{}", "dop_v1_", fake_body(64, HEX, 16))),
+        ("heroku-api-key", format!("K={}{}", "HRKU-AA", fake_body(58, URLSAFE, 17))),
+        ("mailgun-api-key", format!("K={}{}", "key-", fake_body(32, HEX, 18))),
+        ("mailchimp-api-key", format!("K={}-us14", fake_body(32, HEX, 19))),
+        ("square-access-token", format!("K={}{}", "sq0atp-", fake_body(22, URLSAFE, 20))),
+        ("square-oauth-secret", format!("K={}{}", "sq0csp-", fake_body(43, URLSAFE, 21))),
+        ("groq-api-key", format!("K={}{}", "gsk_", fake_body(52, ALNUM, 22))),
+        ("xai-api-key", format!("K={}{}", "xai-", fake_body(80, ALNUM, 23))),
+        ("replicate-api-token", format!("K={}{}", "r8_", fake_body(37, ALNUM, 24))),
+        ("perplexity-api-key", format!("K={}{}", "pplx-", fake_body(48, ALNUM, 25))),
+        ("postman-api-key", format!("K={}{}-{}", "PMAK-", fake_body(24, HEX, 26), fake_body(34, HEX, 27))),
+        ("figma-pat", format!("K={}{}", "figd_", fake_body(40, URLSAFE, 28))),
+        ("airtable-pat", format!("K={}{}.{}", "pat", fake_body(14, ALNUM, 29), fake_body(64, HEX, 30))),
+        ("terraform-cloud-token", format!("K={}.atlasv1.{}", fake_body(14, ALNUM, 31), fake_body(64, URLSAFE, 32))),
+        ("onepassword-service-account", format!("K={}{}", "ops_eyJ", fake_body(300, ALNUM, 33))),
+        ("doppler-token", format!("K={}{}", "dp.pt.", fake_body(43, ALNUM, 34))),
+        ("databricks-token", format!("K={}{}", "dapi", fake_body(32, HEX, 35))),
+        ("pulumi-access-token", format!("K={}{}", "pul-", fake_body(40, HEX, 36))),
+    ];
+    assert_eq!(cases.len(), NEW_PROVIDER_RULE_IDS.len());
+    for (rule, body) in &cases {
+        assert!(NEW_PROVIDER_RULE_IDS.contains(rule), "unlisted {rule}");
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
+        assert!(cred_hits(dir.path(), rule) >= 1, "{rule} not detected in {body}");
+    }
+}
+
+#[test]
+fn test_new_provider_rule_count_delta() {
+    // Secret rules before this task (captured at the time Task 8 was written).
+    const SECRET_RULES_BEFORE: usize = 39;
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let secrets = |ids: &[&str]| {
+        engine.rules.iter().filter(|r| ids.contains(&r.spec.id.as_str())).count()
+    };
+    assert_eq!(secrets(NEW_PROVIDER_RULE_IDS), NEW_PROVIDER_RULE_IDS.len());
+    let total_secret = engine
+        .rules
+        .iter()
+        .filter(|r| r.spec.category == keyhound::model::RuleCategory::Secret)
+        .count();
+    assert_eq!(total_secret, SECRET_RULES_BEFORE + NEW_PROVIDER_RULE_IDS.len());
+}

@@ -1,7 +1,7 @@
 use crate::model::{RuleCategory, Severity};
 use crate::validators::ValidatorKind;
 use anyhow::{Context, Result};
-use regex::{Regex, RegexSet};
+use regex::{Regex, RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -151,7 +151,12 @@ impl RuleEngine {
 
         let compiled_patterns: Vec<String> =
             specs.iter().map(|r| ascii_word_boundaries(&r.pattern)).collect();
-        let regex_set = RegexSet::new(&compiled_patterns).context("failed to compile RegexSet")?;
+        // The default 10 MiB compiled-size cap is exhausted by the ~70 provider rules plus the
+        // bounded-gap whole-buffer rules; raise it (memory only, patterns stay simple).
+        let regex_set = RegexSetBuilder::new(&compiled_patterns)
+            .size_limit(64 * 1024 * 1024)
+            .build()
+            .context("failed to compile RegexSet")?;
 
         let mut rules = Vec::with_capacity(specs.len());
         for (spec, pattern) in specs.into_iter().zip(compiled_patterns) {
@@ -619,6 +624,255 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
                 None,
             )
         },
+        // --- Additional API providers (simple bounded prefix patterns) ---
+        secret_rule(
+            "sentry-dsn",
+            "Sentry DSN",
+            Severity::High,
+            r#"\bhttps://([0-9a-f]{32})@(?:o[0-9]+\.)?[a-z0-9.\-]*ingest(?:\.[a-z]{2})?\.sentry\.io/[0-9]+"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "linear-api-key",
+            "Linear API Key",
+            Severity::High,
+            r#"\b(lin_api_[A-Za-z0-9]{40})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "notion-token",
+            "Notion Integration Token",
+            Severity::High,
+            r#"\b((?:ntn_[A-Za-z0-9]{40,50}|secret_[A-Za-z0-9]{43}))\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "vercel-blob-token",
+            "Vercel Blob Read/Write Token",
+            Severity::High,
+            r#"\b(vercel_blob_rw_[A-Za-z0-9]{12,}_[A-Za-z0-9]{20,})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "netlify-pat",
+            "Netlify Personal Access Token",
+            Severity::High,
+            r#"\b(nfp_[A-Za-z0-9]{36})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "cloudflare-origin-ca-key",
+            "Cloudflare Origin CA Key",
+            Severity::High,
+            r#"\b(v1\.0-[a-f0-9]{24}-[a-f0-9]{146})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "cloudflare-api-token",
+            "Cloudflare API Token",
+            Severity::High,
+            r#"(?i)\bcloudflare[_\-]?(?:api[_\-]?)?(?:token|key)["']?\s*[:=]\s*["']?([A-Za-z0-9_\-]{37,40})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "datadog-api-key",
+            "Datadog API Key",
+            Severity::High,
+            r#"(?i)\b(?:dd|datadog)[_\-]?api[_\-]?key["']?\s*[:=]\s*["']?([a-f0-9]{32})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "datadog-app-key",
+            "Datadog Application Key",
+            Severity::High,
+            r#"(?i)\b(?:dd|datadog)[_\-]?app(?:lication)?[_\-]?key["']?\s*[:=]\s*["']?([a-f0-9]{40})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "newrelic-user-key",
+            "New Relic User API Key",
+            Severity::High,
+            r#"\b(NRAK-[A-Z0-9]{27})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "supabase-access-token",
+            "Supabase Access Token",
+            Severity::High,
+            r#"\b(sbp_[a-f0-9]{40})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "planetscale-token",
+            "PlanetScale Token",
+            Severity::High,
+            r#"\b(pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_\-.]{32,64})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "flyio-access-token",
+            "Fly.io Access Token",
+            Severity::High,
+            r#"\b(fo1_[A-Za-z0-9_\-]{43})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "digitalocean-token",
+            "DigitalOcean Token",
+            Severity::Critical,
+            r#"\b((?:dop|doo|dor)_v1_[a-f0-9]{64})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "heroku-api-key",
+            "Heroku Platform API Key",
+            Severity::High,
+            r#"\b(HRKU-AA[A-Za-z0-9_\-]{58})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "mailgun-api-key",
+            "Mailgun API Key",
+            Severity::High,
+            r#"\b(key-[a-f0-9]{32})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "mailchimp-api-key",
+            "Mailchimp API Key",
+            Severity::High,
+            r#"\b([a-f0-9]{32}-us[0-9]{1,2})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "square-access-token",
+            "Square Access Token",
+            Severity::Critical,
+            r#"\b((?:sq0atp-[A-Za-z0-9_\-]{22}|EAAA[A-Za-z0-9_\-]{60}))\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "square-oauth-secret",
+            "Square OAuth Secret",
+            Severity::Critical,
+            r#"\b(sq0csp-[A-Za-z0-9_\-]{43})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "groq-api-key",
+            "Groq API Key",
+            Severity::High,
+            r#"\b(gsk_[A-Za-z0-9]{52})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "xai-api-key",
+            "xAI API Key",
+            Severity::High,
+            r#"\b(xai-[A-Za-z0-9]{80})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "replicate-api-token",
+            "Replicate API Token",
+            Severity::High,
+            r#"\b(r8_[A-Za-z0-9]{37})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "perplexity-api-key",
+            "Perplexity API Key",
+            Severity::High,
+            r#"\b(pplx-[A-Za-z0-9]{48})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "postman-api-key",
+            "Postman API Key",
+            Severity::High,
+            r#"\b(PMAK-[a-f0-9]{24}-[a-f0-9]{34})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "figma-pat",
+            "Figma Personal Access Token",
+            Severity::High,
+            r#"\b(figd_[A-Za-z0-9_\-]{40})\b"#,
+            Some(3.5),
+            Some(2),
+        ),
+        secret_rule(
+            "airtable-pat",
+            "Airtable Personal Access Token",
+            Severity::High,
+            r#"\b(pat[A-Za-z0-9]{14}\.[a-f0-9]{64})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "terraform-cloud-token",
+            "Terraform Cloud API Token",
+            Severity::Critical,
+            r#"\b([A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_\-]{60,70})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "onepassword-service-account",
+            "1Password Service Account Token",
+            Severity::Critical,
+            r#"\b(ops_eyJ[A-Za-z0-9+/=_\-]{250,})"#,
+            Some(4.0),
+            Some(3),
+        ),
+        secret_rule(
+            "doppler-token",
+            "Doppler Token",
+            Severity::High,
+            r#"\b(dp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,44})\b"#,
+            Some(3.5),
+            Some(3),
+        ),
+        secret_rule(
+            "databricks-token",
+            "Databricks Personal Access Token",
+            Severity::High,
+            r#"\b(dapi[a-f0-9]{32})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
+        secret_rule(
+            "pulumi-access-token",
+            "Pulumi Access Token",
+            Severity::High,
+            r#"\b(pul-[a-f0-9]{40})\b"#,
+            Some(3.0),
+            Some(2),
+        ),
         secret_rule(
             "jwt-token",
             "JSON Web Token (JWT)",
