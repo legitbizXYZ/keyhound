@@ -510,6 +510,9 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
         // Structural prefilter: a run of 12+ lowercase words. The scanner then slides
         // 24..12-word windows over the run (wordlist + checksum) to find the real mnemonic.
         RuleSpec {
+            // Labeled `financial` (crypto value) but kept in the default rule set so a
+            // plain `keyhound scan` still finds it; see builtin_secret_rules placement.
+            category: RuleCategory::Financial,
             validator: Some(ValidatorKind::Bip39Mnemonic),
             ..secret_rule_wb(
                 "crypto-seed-phrase",
@@ -547,6 +550,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
         // Web3 Secret Storage v3: a "crypto" object holding a hex "ciphertext" and a "kdf",
         // in either order, within a bounded distance.
         RuleSpec {
+            category: RuleCategory::Financial,
             preview_match_only: true,
             ..secret_rule_wb(
                 "eth-keystore-json",
@@ -560,6 +564,7 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
         // MetaMask vault: {"data":"<b64>","iv":"<b64>","salt":"<b64>"} (any key order; the
         // quotes may be backslash-escaped when the vault is stored as a JSON string).
         RuleSpec {
+            category: RuleCategory::Financial,
             preview_match_only: true,
             ..secret_rule_wb(
                 "metamask-vault",
