@@ -631,3 +631,47 @@ fn test_putty_private_key_header_and_openssh_pem_no_regression() {
     assert_eq!(pem.len(), 1, "{:?}", report.findings);
     assert!(pem[0].path.ends_with("id_ed25519"));
 }
+
+fn pwx_hits(dir: &std::path::Path, rule: &str) -> usize {
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let report = scan_path(dir, &engine, &ScanConfig::default()).unwrap();
+    report.findings.iter().filter(|f| f.rule_id == rule).count()
+}
+
+#[test]
+fn test_password_export_csv_flags_file_once() {
+    let dir = TempDir::new().unwrap();
+    let body = "name,url,username,password,note\n\
+        example,https://example.com/,alice,hunter2pass,\n\
+        bank,https://bank.example/,alice,Tr0ub4dor&3,\n\
+        mail,https://mail.example/,bob,correcthorse,\n";
+    fs::write(dir.path().join("Chrome Passwords.csv"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "password-export-csv"), 1);
+}
+
+#[test]
+fn test_password_export_json_flags_file_once() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"{
+  "encrypted": false,
+  "folders": [{"id": "f1", "name": "Work"}],
+  "items": [
+    {"id": "1", "type": 1, "name": "a", "login": {"username": "alice", "password": "hunter2pass", "totp": null}},
+    {"id": "2", "type": 1, "name": "b", "login": {"username": "bob", "password": "correcthorse", "totp": null}}
+  ]
+}
+"#;
+    fs::write(dir.path().join("bitwarden_export.json"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "password-export-json"), 1);
+}
+
+#[test]
+fn test_password_export_not_flagged_for_prose() {
+    let dir = TempDir::new().unwrap();
+    let body = "// Validate the password and username before login.\n\
+        fn check(name: &str, url: &str, username: &str, password: &str) {}\n\
+        let items = vec![\"login\", \"password\"];\n";
+    fs::write(dir.path().join("lib.rs"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "password-export-csv"), 0);
+    assert_eq!(pwx_hits(dir.path(), "password-export-json"), 0);
+}

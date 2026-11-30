@@ -464,6 +464,23 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
                 None,
             )
         },
+        // --- Plaintext password-manager exports (flag the file, one finding per file) ---
+        secret_rule_wb(
+            "password-export-csv",
+            "Plaintext Password Export (browser/manager CSV with credential columns)",
+            Severity::Critical,
+            r"(?i)\b(name,url,username,password(?:,[A-Za-z_]+)*)\b",
+            None,
+            None,
+        ),
+        secret_rule_wb(
+            "password-export-json",
+            "Plaintext Password Export (password-manager JSON with login credentials)",
+            Severity::Critical,
+            r#"(?s)"items"\s*:\s*\[.{0,4000}?("login"\s*:\s*\{.{0,1500}?"password"\s*:)"#,
+            None,
+            None,
+        ),
         // --- TOTP / 2FA ---
         RuleSpec {
             validator: Some(ValidatorKind::Base32Secret),
