@@ -270,6 +270,28 @@ pub fn secret_rule_wb(
     }
 }
 
+/// Regex for a MetaMask vault: `data`, `iv`, `salt` base64 string fields, in any order.
+fn metamask_vault_pattern() -> String {
+    let field = |k: &str, min: u32| {
+        format!(r#"\\?"{k}\\?"\s*:\s*\\?"[A-Za-z0-9+/=]{{{min},}}\\?""#)
+    };
+    let (d, i, s) = (field("data", 24), field("iv", 16), field("salt", 16));
+    let sep = r"\s*,\s*";
+    let perms = [
+        [&d, &i, &s],
+        [&d, &s, &i],
+        [&i, &d, &s],
+        [&i, &s, &d],
+        [&s, &d, &i],
+        [&s, &i, &d],
+    ];
+    let alts: Vec<String> = perms
+        .iter()
+        .map(|p| p.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(sep))
+        .collect();
+    format!(r"(\{{\s*(?:{}))", alts.join("|"))
+}
+
 pub fn builtin_secret_rules() -> Vec<RuleSpec> {
     let mut rules = vec![
         // --- Cloud Providers ---
@@ -495,6 +517,33 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             None,
             None,
         )
+        },
+        // --- Wallet files (flag the file; preview limited to the signature) ---
+        // Web3 Secret Storage v3: a "crypto" object holding a hex "ciphertext" and a "kdf",
+        // in either order, within a bounded distance.
+        RuleSpec {
+            preview_match_only: true,
+            ..secret_rule_wb(
+                "eth-keystore-json",
+                "Ethereum Keystore (Web3 Secret Storage v3 JSON)",
+                Severity::High,
+                r#"(?s)("[Cc]rypto"\s*:\s*\{)(?:.{0,600}?"ciphertext"\s*:\s*"[0-9a-fA-F]{16,}".{0,600}?"kdf"\s*:\s*"(?:scrypt|pbkdf2)"|.{0,600}?"kdf"\s*:\s*"(?:scrypt|pbkdf2)".{0,600}?"ciphertext"\s*:\s*"[0-9a-fA-F]{16,}")"#,
+                None,
+                None,
+            )
+        },
+        // MetaMask vault: {"data":"<b64>","iv":"<b64>","salt":"<b64>"} (any key order; the
+        // quotes may be backslash-escaped when the vault is stored as a JSON string).
+        RuleSpec {
+            preview_match_only: true,
+            ..secret_rule_wb(
+                "metamask-vault",
+                "MetaMask Encrypted Vault",
+                Severity::High,
+                &metamask_vault_pattern(),
+                None,
+                None,
+            )
         },
         // --- TOTP / 2FA ---
         RuleSpec {

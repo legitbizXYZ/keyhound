@@ -708,3 +708,52 @@ fn test_password_export_does_not_leak_passwords_in_preview_or_secret() {
         }
     }
 }
+
+#[test]
+fn test_eth_keystore_json_flags_file_once() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"{
+  "version": 3,
+  "id": "3198bc9c-6672-5ab3-d995-4942343ae5b6",
+  "address": "008aeeda4d805471df9b2a5b0f38a0c3bcba786b",
+  "crypto": {
+    "cipher": "aes-128-ctr",
+    "ciphertext": "5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46",
+    "cipherparams": {"iv": "6087dab2f9fdbbfaddc31a909735c1e6"},
+    "kdf": "scrypt",
+    "kdfparams": {"dklen": 32, "n": 262144, "p": 1, "r": 8, "salt": "ab0c7876052600dd703518d6fc3fe8984592145b591fc8fb5c6d43190334ba19"},
+    "mac": "517ead924a9d0dc3124507e3393d175ce3ff7c1e96529c6c555ce9e51205e9b2"
+  }
+}
+"#;
+    fs::write(dir.path().join("UTC--2017-keystore"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "eth-keystore-json"), 1);
+    assert_eq!(pwx_hits(dir.path(), "metamask-vault"), 0);
+}
+
+#[test]
+fn test_eth_keystore_json_uppercase_and_reordered() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"{"Crypto":{"kdf":"pbkdf2","mac":"abcd","ciphertext":"5318b4d5bcd28de64ee5559e671353e1"},"version":3}"#;
+    fs::write(dir.path().join("wallet.json"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "eth-keystore-json"), 1);
+}
+
+#[test]
+fn test_metamask_vault_flags_file_once() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"{"data":"Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4","iv":"YWJjZGVmZ2hpamtsbW5vcA==","salt":"c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0c2E="}"#;
+    fs::write(dir.path().join("000003.log"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "metamask-vault"), 1);
+    assert_eq!(pwx_hits(dir.path(), "eth-keystore-json"), 0);
+}
+
+#[test]
+fn test_wallet_rules_ignore_ordinary_json() {
+    let dir = TempDir::new().unwrap();
+    let body = r#"{"name":"app","version":3,"crypto":{"enabled":true,"cipher":"aes"},
+  "data":"hello","iv":"1","salt":"x","kdf":"none","ciphertext":"see docs"}"#;
+    fs::write(dir.path().join("config.json"), body).unwrap();
+    assert_eq!(pwx_hits(dir.path(), "eth-keystore-json"), 0);
+    assert_eq!(pwx_hits(dir.path(), "metamask-vault"), 0);
+}
