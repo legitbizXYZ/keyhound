@@ -112,7 +112,22 @@ fn collect_candidates<'a>(
     if !matched_indices.matched_any() {
         return;
     }
-    for idx in matched_indices.iter() {
+    collect_matched(segment, offset, more_after, engine, cfg, mode, matched_indices.iter(), out);
+}
+
+/// Collects candidates for the given matched rule indices (indices into `engine.rules`).
+#[allow(clippy::too_many_arguments)]
+fn collect_matched<'a>(
+    segment: &'a str,
+    offset: usize,
+    more_after: bool,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    mode: ScanMode,
+    rule_indices: impl Iterator<Item = usize>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    for idx in rule_indices {
         let compiled = &engine.rules[idx];
         let spec = &compiled.spec;
 
@@ -327,10 +342,13 @@ fn emit_findings<'t>(
 
 /// Scans an in-memory text buffer.
 ///
-/// The whole buffer is run through the `RegexSet` once; most files have no
-/// candidate at all and are rejected here without any per-line work. For files
-/// that do match, each matching rule locates its candidates and only the lines
-/// those candidates touch are scanned with the full per-line logic.
+/// Two passes. Pass 1 runs the whole buffer through the full `RegexSet`; each
+/// matching PerLine rule locates its candidates and only the lines those
+/// candidates touch are scanned with the full per-line logic. Pass 2 (only when
+/// the engine has `ScanMode::WholeBuffer` rules) normalizes whitespace and runs a
+/// dedicated whole-buffer-only `RegexSet`; the normalized copy is built only if
+/// the raw buffer isn't rejected up front, and only the WholeBuffer rules are
+/// evaluated against it. Files with no match in either pass yield no findings.
 ///
 /// This is exact: any per-line match is also a whole-buffer match (`\n` is a
 /// non-word character, so boundaries agree), and every line a whole-buffer match
@@ -348,6 +366,8 @@ pub fn scan_text(
     if !matched.matched_any() && !engine.has_whole_buffer {
         return;
     }
+    // (Pass 2 below uses its own small RegexSet, so clean files cost one full pass
+    // plus one cheap pass over the whole-buffer rules only.)
 
     let bytes = text.as_bytes();
     let line_starts: Vec<usize> = std::iter::once(0)
@@ -400,7 +420,9 @@ const PREVIEW_CONTEXT: usize = 60;
 /// Runs the `ScanMode::WholeBuffer` rules over the whitespace-normalized buffer.
 ///
 /// Findings are reported at the line/column of the match's first byte, mapped back
-/// into the original text. The preview is the original line the match starts on.
+/// into the original text. The preview is taken from the normalized text: the match
+/// plus up to `PREVIEW_CONTEXT` bytes either side, or the match span only for
+/// `preview_match_only` rules.
 fn scan_whole_buffer(
     text: &str,
     line_starts: &[usize],
@@ -409,15 +431,23 @@ fn scan_whole_buffer(
     cfg: &ScanConfig,
     out: &mut Vec<Finding>,
 ) {
+    if engine.whole_buffer_indices.is_empty() {
+        return;
+    }
     let (norm, shifts) = normalize_with_map(text);
+    let wb_matched = engine.whole_buffer_regex_set.matches(&norm);
+    if !wb_matched.matched_any() {
+        return;
+    }
     let mut cands: Vec<Candidate> = Vec::new();
-    collect_candidates(
+    collect_matched(
         &norm,
         0,
         false,
         engine,
         cfg,
         ScanMode::WholeBuffer,
+        wb_matched.iter().map(|i| engine.whole_buffer_indices[i]),
         &mut cands,
     );
     if cands.is_empty() {

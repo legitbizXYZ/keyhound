@@ -51,6 +51,11 @@ pub struct RuleEngine {
     pub rules: Vec<CompiledRule>,
     /// True when at least one rule uses `ScanMode::WholeBuffer`.
     pub has_whole_buffer: bool,
+    /// Dedicated `RegexSet` over only the `ScanMode::WholeBuffer` rules (empty when none),
+    /// so the whole-buffer pass never re-runs the PerLine rules.
+    pub whole_buffer_regex_set: RegexSet,
+    /// `rules` indices of the WholeBuffer rules; set index `i` maps to `whole_buffer_indices[i]`.
+    pub whole_buffer_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,6 +165,7 @@ impl RuleEngine {
             .build()
             .context("failed to compile RegexSet")?;
 
+        let compiled_patterns_ref = compiled_patterns.clone();
         let mut rules = Vec::with_capacity(specs.len());
         for (spec, pattern) in specs.into_iter().zip(compiled_patterns) {
             let regex = Regex::new(&pattern)
@@ -167,13 +173,28 @@ impl RuleEngine {
             rules.push(CompiledRule { spec, regex });
         }
 
-        let has_whole_buffer = rules
+        let whole_buffer_indices: Vec<usize> = rules
             .iter()
-            .any(|r| r.spec.scan_mode == ScanMode::WholeBuffer);
+            .enumerate()
+            .filter(|(_, r)| r.spec.scan_mode == ScanMode::WholeBuffer)
+            .map(|(i, _)| i)
+            .collect();
+        let wb_patterns: Vec<&str> = whole_buffer_indices
+            .iter()
+            .map(|&i| compiled_patterns_ref[i].as_str())
+            .collect();
+        // Same 32 MiB cap and rationale as the full set above.
+        let whole_buffer_regex_set = RegexSetBuilder::new(&wb_patterns)
+            .size_limit(32 * 1024 * 1024)
+            .build()
+            .context("failed to compile whole-buffer RegexSet")?;
+        let has_whole_buffer = !whole_buffer_indices.is_empty();
         Ok(Self {
             regex_set,
             rules,
             has_whole_buffer,
+            whole_buffer_regex_set,
+            whole_buffer_indices,
         })
     }
 }
@@ -746,14 +767,6 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             r#"\b(HRKU-AA[A-Za-z0-9_\-]{58})\b"#,
             Some(3.5),
             Some(3),
-        ),
-        secret_rule(
-            "mailgun-api-key",
-            "Mailgun API Key",
-            Severity::High,
-            r#"\b(key-[a-f0-9]{32})\b"#,
-            Some(3.0),
-            Some(2),
         ),
         secret_rule(
             "mailchimp-api-key",

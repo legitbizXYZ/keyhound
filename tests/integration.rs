@@ -896,7 +896,7 @@ const NEW_PROVIDER_RULE_IDS: &[&str] = &[
     "sentry-dsn", "linear-api-key", "notion-token", "vercel-blob-token", "netlify-pat",
     "cloudflare-origin-ca-key", "cloudflare-api-token", "datadog-api-key", "datadog-app-key",
     "newrelic-user-key", "supabase-access-token", "planetscale-token", "flyio-access-token",
-    "digitalocean-token", "heroku-api-key", "mailgun-api-key", "mailchimp-api-key",
+    "digitalocean-token", "heroku-api-key", "mailchimp-api-key",
     "square-access-token", "square-oauth-secret", "groq-api-key", "xai-api-key",
     "replicate-api-token", "perplexity-api-key", "postman-api-key", "figma-pat",
     "airtable-pat", "terraform-cloud-token", "onepassword-service-account", "doppler-token",
@@ -921,7 +921,6 @@ fn test_new_provider_keys_detected() {
         ("flyio-access-token", format!("K={}{}", "fo1_", fake_body(43, URLSAFE, 15))),
         ("digitalocean-token", format!("K={}{}", "dop_v1_", fake_body(64, HEX, 16))),
         ("heroku-api-key", format!("K={}{}", "HRKU-AA", fake_body(58, URLSAFE, 17))),
-        ("mailgun-api-key", format!("K={}{}", "key-", fake_body(32, HEX, 18))),
         ("mailchimp-api-key", format!("K={}-us14", fake_body(32, HEX, 19))),
         ("square-access-token", format!("K={}{}", "sq0atp-", fake_body(22, URLSAFE, 20))),
         ("square-oauth-secret", format!("K={}{}", "sq0csp-", fake_body(43, URLSAFE, 21))),
@@ -987,7 +986,6 @@ fn test_new_provider_alternation_branches_detected() {
 fn test_new_provider_near_misses_do_not_fire() {
     let cases: Vec<(&str, String)> = vec![
         ("groq-api-key", format!("K={}{}", "gsk_", fake_body(30, ALNUM, 61))),
-        ("mailgun-api-key", format!("K={}{}", "key-", fake_body(32, "ghijklmnopqrstuvwxyz", 62))),
         ("supabase-access-token", format!("K={}{}", "sbp_", fake_body(20, HEX, 63))),
         ("digitalocean-token", format!("K={}{}", "dop_v1_", fake_body(40, HEX, 64))),
         ("postman-api-key", format!("K={}{}-{}", "PMAK-", fake_body(10, HEX, 65), fake_body(34, HEX, 66))),
@@ -997,4 +995,29 @@ fn test_new_provider_near_misses_do_not_fire() {
         fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
         assert_eq!(cred_hits(dir.path(), rule), 0, "{rule} fired on near-miss {body}");
     }
+}
+
+#[test]
+fn test_bare_key_hex32_is_not_mailgun() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("config.js"),
+        concat!("const cacheKey = \"key-", "098f6bcd4621d373cade4e832627b4f6\";\n"),
+    )
+    .unwrap();
+    assert_eq!(cred_hits(dir.path(), "mailgun-api-key"), 0);
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    assert!(!engine.rules.iter().any(|r| r.spec.id == "mailgun-api-key"));
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings.len());
+}
+
+#[test]
+fn test_clean_file_has_no_findings_with_whole_buffer_rules() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "hello world\nnothing to see here\n\n\nfoo bar baz\n").unwrap();
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    assert!(engine.has_whole_buffer && !engine.whole_buffer_indices.is_empty());
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    assert!(report.findings.is_empty());
 }

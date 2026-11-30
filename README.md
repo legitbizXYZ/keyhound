@@ -154,14 +154,14 @@ the AUR `PKGBUILD` lives in [`aur/`](aur/PKGBUILD).
 
 ## what it detects
 
-79 built-in rules (70 secret, 3 financial, 6 PII; the financial and PII ones need `--pii`). run `keyhound rules --pii` for the full table with severities and entropy floors.
+78 built-in rules (69 secret, 3 financial, 6 PII; the financial and PII ones need `--pii`). run `keyhound rules --pii` for the full table with severities and entropy floors.
 
 | category | rules |
 | :--- | :--- |
 | **cloud** | AWS access key id + secret, GCP API key + OAuth token, Azure storage connection string, Google service-account JSON, DigitalOcean, Cloudflare API token + Origin CA key, Fly.io, Heroku, Supabase, PlanetScale, Databricks |
 | **code hosting / registries** | GitHub classic + fine-grained PAT, GitLab PAT, npm, PyPI, Docker Hub, Hugging Face, Netlify, Vercel Blob |
 | **AI** | OpenAI, Anthropic API + admin keys, Groq, xAI, Replicate, Perplexity |
-| **SaaS / dev tools** | Stripe live/restricted, Square, Slack token + webhook, Discord webhook, SendGrid, Mailgun, Mailchimp, Twilio, Shopify, Telegram bot, Sentry DSN, Linear, Notion, Datadog API + app keys, New Relic, Postman, Figma, Airtable |
+| **SaaS / dev tools** | Stripe live/restricted, Square, Slack token + webhook, Discord webhook, SendGrid, Mailchimp, Twilio, Shopify, Telegram bot, Sentry DSN, Linear, Notion, Datadog API + app keys, New Relic, Postman, Figma, Airtable |
 | **infra / secrets management** | Terraform Cloud, Pulumi, 1Password service account, Doppler |
 | **crypto wallets** | BIP-39 seed phrases, Ethereum keystore JSON, MetaMask vault |
 | **2FA** | `otpauth://` TOTP/HOTP secrets |
