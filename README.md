@@ -1,4 +1,15 @@
+<div align="center">
+
 # keyhound
+
+**Your repo remembers every key you ever pasted into it. Your machine remembers even more. `keyhound` finds all of it.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square&labelColor=050505)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-34d399?style=flat-square&labelColor=050505)](https://www.rust-lang.org)
+[![Zero Telemetry](https://img.shields.io/badge/network-none%20%C2%B7%20100%25%20local-0ea5e9?style=flat-square&labelColor=050505)](#scope--security)
+[![legitbiz[research]](https://img.shields.io/badge/legitbiz%5Bresearch%5D-research.legitbiz.xyz-71717a?style=flat-square&labelColor=050505)](https://research.legitbiz.xyz)
+
+</div>
 
 > [!CAUTION]
 > **legal notice**
@@ -12,7 +23,7 @@
 > - **no official builds.** there are no release binaries attached to this repository and none will be provided. a prebuilt `keyhound` offered anywhere else is unofficial and unverified. treat it as untrusted.
 > - **you build it, you own it.** compiling and running keyhound is your decision and your responsibility. read the source before you build it.
 > - **authorized use only.** run keyhound only against code, repositories, artifacts, and data you own or have explicit written permission to examine. scanning systems or data without authorization may violate computer misuse, privacy, and data-protection laws where you are.
-> - **you will handle sensitive data.** keyhound is designed to surface credentials, payment card numbers, government identifiers, and other personal information. whatever it finds is now in your hands, along with any legal duties to protect it, report it, or notify people. disabling redaction (`--no-redact`, `u` in the TUI) and exporting reports (`-o`, `e`) creates copies of that data. store, transmit, and delete them accordingly.
+> - **you will handle sensitive data.** keyhound is designed to surface credentials, payment card numbers, government identifiers, and other personal information. whatever it finds is now in your hands, along with any legal duties to protect it, report it, or notify people. keyhound prints what it finds in plaintext unless you pass `--redact`, and terminal output, logs, and exported reports (`-o`, `e`) are copies of that data. store, transmit, and delete them accordingly.
 > - **findings are not conclusions.** results may be incomplete or wrong. a clean scan does not mean a codebase is free of secrets or personal data, and a finding does not prove a credential is live or was exposed. don't rely on keyhound alone for compliance, audit, incident-response, or legal decisions.
 > - **in-place redaction is destructive.** the TUI's `r` action rewrites files on disk. it does not revoke or rotate anything, and it does not touch git history, archives, backups, or copies elsewhere. back up first.
 > - **no warranty, no liability.** keyhound is provided "as is" under the [MIT license](LICENSE), without warranty of any kind. to the maximum extent permitted by law, the authors and contributors are not liable for any claim, damage, data loss, or other liability arising from its use or misuse.
@@ -20,223 +31,273 @@
 >
 > by building, installing, or running keyhound you acknowledge that you have read this notice and accept these terms.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square&labelColor=050505)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.75%2B-34d399?style=flat-square&labelColor=050505)](https://www.rust-lang.org)
-[![web](https://img.shields.io/badge/web-research.legitbiz.xyz-71717a?style=flat-square&labelColor=050505)](https://research.legitbiz.xyz)
+---
 
-**your repo remembers every key you ever pasted into it. keyhound finds them.**
+**`keyhound`** is a high-speed, parallel secret, PII, and payment-card scanner written in Rust. It hunts across working trees, multiple directories simultaneously, every commit in git history, in-memory archives (`.zip`, `.tar.gz`, `.whl`, `.jar`, `.crate`), and raw or multi-GB email mailboxes (`.eml`, `.emlx`, `.mbox`, Maildir — MIME attachments decoded on the fly) without writing a single temporary file to disk.
 
-a parallel secret, PII, and payment card scanner written in rust. it reads the working tree, every commit in git history, the inside of archives, and email (`.eml` / `.mbox`, attachments decoded), all in memory with nothing extracted to disk, then hands you a TUI to triage what it found. one static binary. no network calls. no telemetry.
+Run `keyhound` with no arguments to drop straight into its **interactive TUI**, pick high-value directories (`~/.ssh`, `~/.aws`, `~/.config`, `/etc`, `~/Downloads`, …), watch live progress and streaming findings roll in, and triage, baseline, or redact in place. **One binary. Zero network calls. Zero telemetry.**
 
 <p align="center">
   <img src="assets/demo.gif" alt="keyhound scanning a working tree, git history, and gating CI with a baseline" width="900" />
 </p>
 
+## Why `keyhound`?
+
+| | |
+| :--- | :--- |
+| **Interactive TUI by default** | Launch straight into a clean menu with OS-aware high-value directory presets, live progress bar, streaming results, full-screen inspection, in-place redaction, undo, and built-in workflows (`?`). |
+| **True parallel multi-directory scanning** | Walk and scan multiple directories simultaneously across every CPU core—scanning begins immediately before traversal finishes. |
+| **Sees where other scanners stop** | Reads `.env` and dotfiles, full git history (even UTF-16 blobs, commit messages, and `.gitattributes`-hidden diffs), nested archives in memory, and multi-GB mailboxes with decoded MIME attachments. |
+| **High signal, low noise** | 78 curated rules backed by `RegexSet` prefiltering, per-rule Shannon entropy floors, placeholder rejection, cryptographic/checksum validators (Luhn, mod-97, SSA, ABA, BIP-39), and one-secret-one-finding deduplication. |
+| **100% local & honest about blind spots** | Zero outbound traffic. Anything skipped due to permissions, size limits, or encrypted archives is explicitly reported in **not scanned** (`stats.unscanned`) rather than silently called clean. |
+
 ---
 
-## workflow
+## Quick Start
 
-keyhound is built around one loop: **find → triage → baseline → gate**. sweep once, decide what's real, freeze what's accepted, and fail the build on anything new.
-
-```
-  ┌────────────┐    ┌────────────┐    ┌────────────┐    ┌────────────┐
-  │ 1. find    │ -> │ 2. triage  │ -> │ 3. baseline│ -> │ 4. gate    │
-  │ scan / git │    │ tui        │    │ -b file    │    │ ci + hook  │
-  └────────────┘    └────────────┘    └────────────┘    └────────────┘
-```
-
-### 1. find
-
-sweep the working tree. hidden files like `.env` are scanned by default; `.gitignore` is respected.
+Build from source (see [Install](#install) for all options):
 
 ```bash
-keyhound scan .                       # secrets only
-keyhound scan . --pii -a              # + PII/cards + inside archives
-keyhound scan ./dist -a -s high       # release artifacts, high+ only
-keyhound scan ~/Mail -a               # mailboxes, attachments, zipped attachments
+git clone https://github.com/legitbizXYZ/keyhound.git
+cd keyhound && cargo install --path .
 ```
 
-then dig through history. deleting a file doesn't delete the commit that added it.
+Then run `keyhound`:
 
 ```bash
-keyhound git .                        # full history, deduped by fingerprint
-keyhound git . -n 500                 # last 500 commits
-keyhound git . --since "90 days ago"
-keyhound git . --rev main..feature    # just this branch
+# Open the interactive TUI launch menu (default)
+keyhound
+
+# Parallel multi-directory sweep across high-value locations
+keyhound scan ~/.ssh ~/.aws ~/.config ~/Downloads /etc --pii -a
+
+# Audit an entire git repository's commit history
+keyhound git . --all
+
+# Gate CI on any new unbaselined secret (exit 1 on findings)
+keyhound scan . --fail-on-findings --redact
 ```
 
-history findings carry the commit, author, date, and subject so you know which key to rotate and when it leaked.
+---
 
-### 2. triage
+## The Workflow: Find → Triage → Baseline → Gate
 
-open the results in the TUI: `keyhound tui .`, or add `-i` to any `scan` / `git` run.
+`keyhound` is built around one tight security loop: sweep everything, review what's real in the TUI, freeze accepted fingerprints into a baseline, and block regressions in pre-commit hooks and CI.
+
+```text
+  ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
+  │ 1. FIND          │ -> │ 2. TRIAGE        │ -> │ 3. BASELINE      │ -> │ 4. GATE          │
+  │ parallel scan /  │    │ interactive TUI  │    │ fingerprint lock │    │ pre-commit + CI  │
+  │ git / mail / zip │    │ redact & ignore  │    │ (-b baseline)    │    │ (--fail / SARIF) │
+  └──────────────────┘    └──────────────────┘    └──────────────────┘    └──────────────────┘
+```
+
+### 1. Find
+
+Sweep one or more directories in parallel. Hidden dotfiles like `.env` are scanned by default; `.gitignore` is respected for untracked files while committed files are always checked (and ignored `.env` files are flagged—pass `--include-ignored` to scan them too).
+
+```bash
+keyhound scan .                                       # current working tree (secrets)
+keyhound scan ~/.ssh ~/.aws ~/.config /etc            # multiple directories in parallel
+keyhound scan . --pii -a                              # + PII, payment cards & in-memory archives
+keyhound scan ./dist -a -s high                       # release artifacts, high & critical only
+keyhound scan ~/Mail -a --pii                         # mailboxes, decoded MIME parts & zip attachments
+```
+
+Then sweep git history—deleting a file never deletes the commit that leaked it:
+
+```bash
+keyhound git .                                        # full commit history, deduped by fingerprint
+keyhound git . --staged                               # only staged changes (pre-commit check)
+keyhound git . -n 500                                 # last 500 commits
+keyhound git . --since "90 days ago"                  # recent history window
+keyhound git . --rev main..feature                    # changes introduced by a branch
+```
+
+Every git finding carries its commit SHA, author, date, and subject so you know **which** key to rotate and **when** it leaked. Commit messages and UTF-16 files are scanned automatically, and repository git config tricks (`log.showRoot`, `diff.relative`, `.gitattributes` `-diff`/`binary`) cannot blind the scanner.
+
+> **Plaintext by default, transparent about gaps:** `keyhound` shows matched values in full—and for whole-file secrets (private keys, password-manager exports, crypto wallets, service-account JSON), displays the full contents. Pass `--redact` to mask all output. Unreadable files, oversized text files (`--max-file-size`), and encrypted/corrupt archives are explicitly listed under **not scanned** (`stats.unscanned`), never quietly counted as clean.
+
+### 2. Triage (Interactive TUI)
+
+Run bare **`keyhound`** (or pass `-i` to any `scan` / `git` command) to enter the interactive terminal UI:
+
+- **Single-pane Launch Menu:** Choose working tree, high-value directories, git history, staged changes, custom target path (`t`), rules browser (`6`), or the styled **Help & Example Workflows** guide (`?` or `7`). Toggle `p` (PII), `a` (archives), `e` (email), `h` (ignored), and `u` (masked) right from the menu.
+- **High-Value Directories Picker (`2` or `d`):** Auto-detects sensitive locations on your machine (`~/.ssh`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/Downloads`, `~/Desktop`, `~/Documents`, Mail, shell histories, `/etc`). Press `Space` to multi-select (or `a` for all) and `Enter` to scan them all in parallel.
+- **Live Two-Pane Active Scan View:** The moment a scan starts, the left pane tracks your active targets and real-time `CRIT / HIGH / MED / LOW` totals while the **second pane** displays a live progress bar, throughput counters, active file path, and **live streaming results** as findings are discovered—then drops seamlessly into full triage.
 
 <p align="center">
   <img src="assets/tui.gif" alt="keyhound TUI: filtering by category and severity, searching, ignoring a finding, saving a baseline" width="900" />
 </p>
 
-| key | action |
+| Key | Action |
 | :--- | :--- |
-| `j` / `k`, `d` / `b`, `g` / `G` | move / page / jump to top or bottom |
-| `/` | live search across path, rule, and snippet |
-| `f` | cycle severity filter (all / crit / high+ / med+) |
-| `c` | cycle category filter (all / secret / financial / PII) |
-| `u` | toggle the unredacted value preview |
-| `i` | mark a finding as ignored (accepted risk, test fixture, false positive) |
-| `r` | redact the value in place in the local file (asks first) |
-| `s` | save ignored fingerprints to `keyhound-baseline.json` |
-| `e` | export the current filtered view to `keyhound-report.json` |
-| `?` / `q` | help / quit |
+| `enter` | Open full-screen view (`j`/`k` scroll, `space`/`b` page, `n`/`p` next/prev finding, `esc` back) |
+| `j` / `k`, `d` / `b`, `g` / `G` | Move / page / jump to top or bottom |
+| `/` | Live search across path, rule ID, value, and commit metadata |
+| `f` / `c` / `o` / `S` | Cycle severity / category / triage status / sort order (`severity`, `path`, `rule`) |
+| `u` | Toggle hiding / showing secret values (redacts every known value visible in the source pane) |
+| `i` / `I` / `z` | Ignore finding & advance / bulk ignore current view / undo last ignore |
+| `r` | Redact inline value on disk (confirms first; works in full-screen view too) |
+| `v` | Open the file in `$VISUAL` / `$EDITOR` at the exact line |
+| `y` / `Y` | Copy `path:line` / displayed value to the system clipboard |
+| `U` | Inspect all unscanned files and why they were skipped |
+| `m` / `R` | Return to the launch menu / rescan while preserving triage state |
+| `s` / `e` | Save ignored fingerprints to baseline / export current view to `keyhound-report.json` |
+| `?` / `q` | Open styled Help & Example Workflows guide / quit (guards unsaved baseline changes) |
 
-in-place redaction only applies to files on disk. archive entries, email attachments, and git history can't be rewritten from the TUI: rotate the key.
+> Accepted baseline findings load as ignored and stay out of your way—press `o` to review them or `i` to un-ignore. In-place redaction (`r`) only edits local files on disk; rotate keys found in git history, archives, or emails.
 
-the source pane redacts every known value on screen, not just the selected one, until you press `u`.
+### 3. Baseline
 
-### 3. baseline
-
-a baseline is a list of fingerprints keyhound should stop reporting. fingerprints hash rule + path + value, not line number, so moving code around doesn't break them.
-
-```bash
-# accept everything currently present (legacy repo, first rollout)
-keyhound scan . -f json -o baseline.json
-
-# or only what you explicitly ignored in the TUI (`i`, then `s`)
-keyhound tui . -b keyhound-baseline.json
-```
-
-any previous keyhound JSON report works as a baseline too.
-
-### 4. gate
-
-fail on anything not in the baseline:
+A baseline stores stable fingerprints (`rule + project path + value`, independent of line numbers) so refactoring doesn't re-trigger accepted findings—while a *different* secret at the same path still alerts.
 
 ```bash
-keyhound scan . -b baseline.json --fail-on-findings   # exit 1 on new findings
+# Freeze everything currently present (ideal for adopting keyhound on a legacy repo)
+keyhound scan . --save-baseline
+
+# Or interactively ignore only accepted fixtures in the TUI (`i`, then `s`)
+keyhound tui .
 ```
 
-**pre-commit hook** (`.git/hooks/pre-commit`):
+Inside a git repository, `keyhound.toml` and `keyhound-baseline.json` are discovered automatically from the scanned path up to the repo root (`--no-config` / `--no-baseline` to disable). One baseline covers `scan`, `git`, and `tui`. Any prior `keyhound` JSON report also works directly as a baseline (`-b report.json`).
+
+### 4. Gate (Pre-Commit & CI)
+
+Block new leaks before they ever leave a laptop or merge to `main`:
 
 ```bash
-#!/bin/sh
-exec keyhound git . --staged --fail-on-findings
+# Exit 1 on any new finding not in baseline (exit 2 on runtime errors)
+keyhound scan . --fail-on-findings --redact
 ```
 
-**github actions** with code scanning:
+**Git pre-commit hook** (scans staged changes; never overwrites custom hooks without `--force`):
+
+```bash
+keyhound hook install                 # add --pii to include PII & cards
+keyhound hook status                  # inspect hook state
+keyhound hook uninstall               # cleanly remove
+```
+
+**GitHub Actions + Code Scanning (SARIF is always redacted):**
 
 ```yaml
-- run: cargo install keyhound
-- run: keyhound scan . -b baseline.json -f sarif -o keyhound.sarif
+- run: cargo install --git https://github.com/legitbizXYZ/keyhound
+- run: keyhound scan . --fail-on-findings -f sarif -o keyhound.sarif
 - uses: github/codeql-action/upload-sarif@v3
+  if: always()
   with:
     sarif_file: keyhound.sarif
 ```
 
 ---
 
-## install
+## What It Detects
+
+**78 built-in rules** (**66 secret**, **6 financial**, **6 PII**). Secrets, private keys, password-manager exports, 2FA URIs, BIP-39 seed phrases, and crypto wallets run **by default**; add `--pii` to enable payment cards, IBANs, routing numbers, and personal data, or `--only-pii` to audit data dumps and logs exclusively. Run `keyhound rules --pii` (or press `6` in the TUI) to inspect every rule, severity, and entropy threshold.
+
+| Category | Coverage |
+| :--- | :--- |
+| **Cloud & Data** | AWS access key ID + secret, GCP API key + OAuth token + service-account JSON, Azure storage connection strings, DigitalOcean, Cloudflare API token + Origin CA key, Fly.io, Heroku, Supabase, PlanetScale, Databricks |
+| **Code & Registries** | GitHub classic + fine-grained PATs, GitLab PATs, npm, PyPI, Docker Hub, Hugging Face, Netlify, Vercel Blob |
+| **AI Providers** | OpenAI, Anthropic API + admin keys + OAuth tokens, Groq, xAI, Replicate, Perplexity |
+| **SaaS & Dev Tools** | Stripe live/restricted, Square, Slack tokens + webhooks, Discord webhooks, SendGrid, Mailchimp, Twilio, Shopify, Telegram bot, Sentry DSN, Linear, Notion, Datadog API + app keys, New Relic, Postman, Figma, Airtable |
+| **Infra & Secrets Managers** | Terraform Cloud, Pulumi, 1Password service accounts, Doppler |
+| **Crypto Wallets** | BIP-39 seed phrases (any formatting: wrapped, numbered, comma/quoted, uppercase), Ethereum keystore JSON, MetaMask vaults |
+| **Keys, Auth & Dotfiles** | PEM, PGP & PuTTY private keys, `otpauth://` TOTP/HOTP secrets, `.netrc`, `.git-credentials`, `.npmrc` |
+| **Password Exports** | Plaintext CSV & JSON exports from Chrome, Firefox, Safari, Bitwarden, LastPass, 1Password, KeePassXC |
+| **Generic Credentials** | Database connection URIs (`postgresql+psycopg2://`, `redis://`, etc.), JWTs, hardcoded `Bearer` headers, high-entropy & hex credential assignments |
+| **Financial (`--pii`)** | Payment card numbers (Luhn-validated), IBANs (mod-97), US ABA routing numbers (checksum-validated) |
+| **PII (`--pii`)** | US SSNs (SSA-validated + contextual), passport numbers, dates of birth, phone numbers, email addresses |
+
+### Built for Speed
+
+1. **Single-pass `RegexSet` prefilter:** One pass decides which specific rules can match a file; only matching rules extract captures. Multi-line and whole-buffer rules run separately with literal prefilters intact.
+2. **Work-stealing parallel walk:** Directory traversal and scanning execute concurrently on the same thread pool via `ignore`, even across multiple root directories at once.
+3. **Smart default excludes:** Binaries, media, lockfiles, minified bundles, and source maps are skipped automatically (`--no-default-excludes` overrides).
+
+### Built for Signal, Not Noise
+
+- **One secret, one finding:** A provider token inside a database URL, `Bearer` header, or `.npmrc` line is reported once by its specific provider rule.
+- **Mathematical validation:** Luhn, IBAN mod-97, SSA area/group ranges, ABA routing checksums, and full BIP-39 wordlist verification eliminate false positives on random numbers and prose.
+- **Entropy & placeholder filtering:** Per-rule Shannon entropy floors, character-class checks, and placeholder rejection (`${VAR}`, `{{token}}`, `process.env.*`, `your_api_key`, `EXAMPLE`, `changeme`, repeated characters).
+- **Standard inline suppressions:** Honors `keyhound:ignore`, `gitleaks:allow`, `nosec`, `pragma: allowlist secret`, and `secret-scan:ignore` on the offending line.
+
+---
+
+## Deep Inspection: Mailboxes & Archives
+
+### Email Mailboxes (On by Default)
+
+`.eml`, `.emlx`, `.mbox`, and extension-less Maildir messages are parsed automatically on every `scan` and `tui` run (`--no-mail` disables):
+
+- Raw messages are scanned with exact line numbers (`inbox.mbox:4812`).
+- Base64 and quoted-printable MIME parts are decoded in memory—catching keys hidden in attached `.env` files or split across soft line breaks (`inbox.mbox::msg-37::prod.env:2`).
+- Nested forwarded messages (`message/rfc822`) are followed recursively, and zipped/tarred attachments open automatically when `-a` is enabled.
+- Multi-GB exports (Google Takeout `.mbox`, Apple Mail, Thunderbird `Inbox`) stream one message at a time under `--max-archive-size` and `--max-file-size` memory budgets.
+
+### In-Memory Archives (`-a` / `--scan-archives`)
+
+Inspects `.tar.gz`, `.tgz`, `.tar`, `.zip`, `.whl`, `.jar`, and `.crate` completely in memory—nothing is ever extracted to disk. Findings pinpoint exact inner paths (`dist/release.zip::settings.py:3`). Built-in zip-bomb protection enforces `--max-file-size` (default `2 MiB` per entry) and `--max-archive-size` (default `64 MiB` uncompressed per archive; both accept human units like `10M`).
+
+---
+
+## Install
+
+Requires **Rust 1.88+**. Because `keyhound` is distributed strictly as source code, build it locally:
 
 ```bash
-cargo install keyhound                                         # crates.io
-cargo install --git https://github.com/legitbizXYZ/keyhound    # latest main
-yay -S keyhound                                                # arch (AUR)
-```
-
-from source:
-
-```bash
+# Build and install directly from source (recommended)
 git clone https://github.com/legitbizXYZ/keyhound.git
-cd keyhound && cargo build --release    # ./target/release/keyhound
+cd keyhound && cargo install --path .
+
+# Or install directly via git / crates.io / AUR
+cargo install --git https://github.com/legitbizXYZ/keyhound
+cargo install keyhound
+yay -S keyhound                                       # Arch Linux (PKGBUILD in aur/)
 ```
 
-the AUR `PKGBUILD` lives in [`aur/`](aur/PKGBUILD).
+To compile without installing globally:
+
+```bash
+cargo build --release                                 # outputs ./target/release/keyhound
+```
 
 ---
 
-## what it detects
+## CLI Reference
 
-78 built-in rules (66 secret, 6 financial, 6 PII). the card/IBAN/routing and PII rules need `--pii`; everything else — including crypto seed phrases and wallets — is found by a plain `keyhound scan`. run `keyhound rules --pii` for the full table with severities and entropy floors.
-
-| category | rules |
+| Command | Description |
 | :--- | :--- |
-| **cloud** | AWS access key id + secret, GCP API key + OAuth token, Azure storage connection string, Google service-account JSON, DigitalOcean, Cloudflare API token + Origin CA key, Fly.io, Heroku, Supabase, PlanetScale, Databricks |
-| **code hosting / registries** | GitHub classic + fine-grained PAT, GitLab PAT, npm, PyPI, Docker Hub, Hugging Face, Netlify, Vercel Blob |
-| **AI** | OpenAI, Anthropic API + admin keys, Groq, xAI, Replicate, Perplexity |
-| **SaaS / dev tools** | Stripe live/restricted, Square, Slack token + webhook, Discord webhook, SendGrid, Mailchimp, Twilio, Shopify, Telegram bot, Sentry DSN, Linear, Notion, Datadog API + app keys, New Relic, Postman, Figma, Airtable |
-| **infra / secrets management** | Terraform Cloud, Pulumi, 1Password service account, Doppler |
-| **crypto wallets** | BIP-39 seed phrases, Ethereum keystore JSON, MetaMask vault |
-| **2FA** | `otpauth://` TOTP/HOTP secrets |
-| **SSH / keys** | PEM private keys, PuTTY private key files |
-| **password manager exports** | plaintext browser/manager CSV and JSON exports with credential columns |
-| **credential dotfiles** | `.netrc` passwords, `.git-credentials` URLs, `.npmrc` auth tokens |
-| **generic** | DB connection URIs with credentials, JWTs, hardcoded `Bearer` headers, high-entropy assignments |
-| **financial** (`--pii`) | card numbers (Luhn), IBAN (mod-97), US ABA routing (checksum) |
-| **PII** (`--pii`) | US SSN (SSA-validated + contextual), passport, date of birth, phone, email |
+| `keyhound` | Launch the interactive TUI menu (default) |
+| `keyhound tui [PATHS...]` | Scan one or more paths in parallel and open straight into TUI triage |
+| `keyhound scan [PATHS...]` | Scan one or more files or directories in parallel |
+| `keyhound git [PATH]` | Scan commit history (or staged index with `--staged`) |
+| `keyhound hook <install\|uninstall\|status>` | Manage the git pre-commit hook |
+| `keyhound rules` | List active built-in & custom detection rules (`--pii`, `--only-pii`, `-c`) |
 
-the seed phrase, 2FA, wallet, password-export, and dotfile rules are found by a plain `keyhound scan` without `--pii` (seed phrases and crypto wallets are labeled *financial* but still scanned by default).
+### Shared Flags (`scan` & `git`)
 
-`--only-pii` drops the secret rules entirely, for auditing data exports, logs, and support dumps.
-
-### how it stays fast
-
-1. a single `RegexSet` pass over each file decides which rules could match at all.
-2. only those rules run capture extraction.
-3. the directory walk and the scan run in parallel across cores (`ignore`'s parallel walker), so scanning starts before the walk finishes.
-
-binaries, images, lockfiles, minified bundles, and source maps are skipped by default (`--no-default-excludes` to include them).
-
-### how it stays quiet
-
-- per-rule Shannon entropy floors and character-class checks
-- placeholder filtering: `${VAR}`, `{{token}}`, `process.env.*`, `your_api_key`, `EXAMPLE`, `changeme`, repeated characters
-- validators for structured data: Luhn, mod-97, SSA ranges, ABA checksums
-- inline suppressions on the offending line: `keyhound:ignore`, `gitleaks:allow`, `nosec`, `pragma: allowlist secret`, `secret-scan:ignore`
-
-### email
-
-`.eml`, `.emlx`, and `.mbox` files (plus extension-less Maildir messages, detected by their headers) are parsed on every `scan` and `tui` run. `--no-mail` turns it off.
-
-- the raw message is scanned with real line numbers, so headers and plain bodies point at `inbox.mbox:4812`
-- base64 and quoted-printable parts are decoded and scanned too: a key in an attached `.env`, or one split across a quoted-printable soft line break, is found at `inbox.mbox::msg-37::prod.env:2`
-- forwarded messages are followed; zip / tar attachments are opened with `-a`
-- images, audio, video, and fonts are skipped; a value seen in the raw text isn't reported again from its decoded part
-- mailboxes are streamed one message at a time, so a multi-GB Takeout `.mbox` is fine. each message is capped at `--max-archive-size`, each decoded part at `--max-file-size`
-
-pair it with `--pii` to also flag the addresses, phone numbers, and card numbers people email around.
-
-### archives
-
-`-a` / `--scan-archives` reads `.tar.gz`, `.tgz`, `.tar`, `.zip`, `.whl`, `.jar`, and `.crate` in memory. findings point inside the archive (`dist/release.zip::settings.py:3`). zip-bomb guards: `--max-file-size` (default 2 MiB per entry) and `--max-archive-size` (default 64 MiB uncompressed per archive).
-
----
-
-## reference
-
-| subcommand | does |
+| Flag | Description |
 | :--- | :--- |
-| `keyhound scan [PATH]` | scan a file or directory |
-| `keyhound git [PATH]` | scan commit history, or staged changes with `--staged` |
-| `keyhound tui [PATH]` | scan and open the triage dashboard (PII + archives + email on; `--no-pii`, `--no-archives`, `--no-mail`, `--git`) |
-| `keyhound rules` | list detection rules (`--pii`, `--only-pii`, `-c`) |
+| `-f, --format <pretty\|json\|ndjson\|sarif>` | Output format (default: `pretty`) |
+| `-o, --output <FILE>` | Write report to file instead of stdout (owner-only `0600` when unredacted) |
+| `-s, --min-severity <low\|medium\|high\|critical>` | Filter findings below threshold |
+| `--pii` / `--only-pii` | Include PII & card rules / run PII & card rules exclusively |
+| `-c, --config <FILE>` | Load custom rules & allowlists from TOML |
+| `-b, --baseline <FILE>` | Suppress fingerprints from a baseline or previous JSON report |
+| `--save-baseline` | Write all reported fingerprints to the baseline |
+| `-i, --interactive` | Open scan results directly in the TUI |
+| `--fail-on-findings` | Exit `1` on findings (with `-i`, exit `1` if findings remain open) |
+| `--no-entropy` | Disable generic high-entropy secret detection |
+| `--redact` | Mask all secret/PII values in output and reports |
 
-shared flags for `scan` and `git`:
+- **`scan`-only flags:** `-a` / `--scan-archives`, `--no-mail`, `--include-ignored`, `--skip-hidden`, `--max-file-size`, `--max-archive-size`, `-j <threads>`.
+- **`git`-only flags:** `--staged`, `-n <commits>`, `--rev <range>`, `--since <date>`, `--all`, `--all-occurrences`, `-j <threads>`.
 
-| flag | does |
-| :--- | :--- |
-| `-f, --format <pretty\|json\|ndjson\|sarif>` | output format (default `pretty`) |
-| `-o, --output <FILE>` | write to a file instead of stdout |
-| `-s, --min-severity <low\|medium\|high\|critical>` | drop findings below this |
-| `--pii` / `--only-pii` | add PII + card rules / use only them |
-| `-c, --config <FILE>` | custom rules and allowlists (TOML) |
-| `-b, --baseline <FILE>` | ignore fingerprints from a baseline or prior JSON report |
-| `-i, --interactive` | open results in the TUI |
-| `--fail-on-findings` | exit `1` if anything is reported |
-| `--no-entropy` | disable the generic high-entropy rule |
-| `--no-redact` | print full values. don't pipe this into CI logs |
+### Custom Rules & Allowlists (`keyhound.toml`)
 
-`scan` only: `-a`, `--no-mail`, `--include-ignored`, `--skip-hidden`, `--max-file-size`, `--max-archive-size`, `-j <threads>`.
-`git` only: `--staged`, `-n <commits>`, `--rev <range>`, `--since <date>`, `--all-occurrences`.
-
-### custom rules (`keyhound.toml`)
+Drop a `keyhound.toml` in your project root (loaded automatically, or pass `-c <file>`):
 
 ```toml
 [[rules]]
@@ -252,20 +313,22 @@ paths = ['^tests/fixtures/', '\.snap$']
 secrets = ['^TEST_']
 ```
 
-```bash
-keyhound scan . -c keyhound.toml
-```
+Unknown config keys and out-of-range `secret_group` indices are caught immediately at startup.
 
 ---
 
-## scope
+## Scope & Security
 
-keyhound is for auditing code, artifacts, and data you own or are authorized to test. output is redacted by default. treat `--no-redact`, `u`, and exported reports as sensitive.
+`keyhound` is intended strictly for auditing code, workstations, artifacts, and data you own or have explicit written authorization to inspect. Values are displayed in plaintext by default so you can verify and rotate real leaks quickly—always pass `--redact` in CI pipelines or whenever logs and reports may be stored or shared. SARIF output is always redacted.
 
-found a bug in keyhound itself? report it privately: `research@legitbiz.xyz` ([PGP](https://research.legitbiz.xyz/research-legitbiz.asc)).
+Found a vulnerability or bug in `keyhound` itself? Report it privately to **`research@legitbiz.xyz`** ([PGP key](https://research.legitbiz.xyz/research-legitbiz.asc)).
 
-## license
+## License
 
-MIT. see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
 
-<sub>part of <a href="https://research.legitbiz.xyz"><code>legitbiz[research]</code></a>. take back your stack.</sub>
+---
+
+<div align="center">
+  <sub>Built by <a href="https://research.legitbiz.xyz"><strong><code>legitbiz[research]</code></strong></a> · <a href="https://research.legitbiz.xyz">research.legitbiz.xyz</a> · Take back your stack.</sub>
+</div>

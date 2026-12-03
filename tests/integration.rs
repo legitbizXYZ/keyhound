@@ -1021,3 +1021,359 @@ fn test_clean_file_has_no_findings_with_whole_buffer_rules() {
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
     assert!(report.findings.is_empty());
 }
+
+#[test]
+fn test_git_history_and_staged_detect_whole_buffer_rules() {
+    let dir = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+
+    // Commit 1: multi-line BIP-39 seed phrase + multi-line .netrc
+    fs::write(
+        dir.path().join("seed.txt"),
+        format!("header\n{}\n", SEED12.replace(' ', "\n")),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".netrc"),
+        "machine api.example.com\n  login bob\n  password s3cr3tT0ken99\n", // gitleaks:allow (test fixture)
+    )
+    .unwrap();
+    git(&["add", "seed.txt", ".netrc"]);
+    git(&["commit", "-q", "-m", "add seed and netrc"]);
+
+    // Commit 2: delete both from HEAD
+    fs::remove_file(dir.path().join("seed.txt")).unwrap();
+    fs::remove_file(dir.path().join(".netrc")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "cleanup"]);
+
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let cfg = ScanConfig::default();
+    let hist = scan_git(dir.path(), &engine, &cfg, &GitScanOptions::default()).unwrap();
+    let ids: Vec<&str> = hist.findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert!(ids.contains(&"crypto-seed-phrase"), "got: {ids:?}");
+    assert!(ids.contains(&"netrc-password"), "got: {ids:?}");
+    let seed_f = hist.findings.iter().find(|f| f.rule_id == "crypto-seed-phrase").unwrap();
+    assert_eq!(seed_f.line, 2);
+    assert_eq!(seed_f.commit.as_ref().unwrap().subject, "add seed and netrc");
+    let netrc_f = hist.findings.iter().find(|f| f.rule_id == "netrc-password").unwrap();
+    assert_eq!(netrc_f.line, 3);
+
+    // Stage a plaintext password export CSV without committing and verify --staged catches it.
+    fs::write(
+        dir.path().join("export.csv"),
+        "name,url,username,password,note\nbank,https://b.test,alice,hunter2pass,\n",
+    )
+    .unwrap();
+    git(&["add", "export.csv"]);
+    let staged = scan_git(
+        dir.path(),
+        &engine,
+        &cfg,
+        &GitScanOptions {
+            staged: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        staged.findings.iter().any(|f| f.rule_id == "password-export-csv"),
+        "staged findings: {:?}",
+        staged.findings
+    );
+}
+
+#[test]
+fn test_mail_forwarded_zip_rfc2231_and_multiple_attachments() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = TempDir::new().unwrap();
+    let fake_ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+
+    // Build an in-memory zip with a secret.
+    let mut zip_bytes = Vec::new();
+    {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+        z.start_file("prod.env", SimpleFileOptions::default()).unwrap();
+        z.write_all(format!("TOKEN={fake_ghp}\n").as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+
+    // Forwarded email (MIME depth 3: multipart/mixed -> message/rfc822 -> multipart/mixed -> zip)
+    // with RFC 2231 multi-segment filename so the `.zip` extension lives in segment 1!
+    let inner_eml = format!(
+        "From: bob@acme-corp.io\r\nSubject: fwd\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"IN\"\r\n\r\n\
+         --IN\r\nContent-Type: application/zip\r\n\
+         Content-Disposition: attachment; filename*0=\"prod_backup_\"; filename*1=\"archive.zip\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--IN--\r\n",
+        b64(&zip_bytes)
+    );
+    let outer_eml = format!(
+        "From: alice@acme-corp.io\r\nSubject: outer\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n\
+         --OUT\r\nContent-Type: message/rfc822\r\n\r\n{inner_eml}\r\n--OUT--\r\n"
+    );
+    fs::write(dir.path().join("forwarded.eml"), outer_eml).unwrap();
+
+    // Separate email with TWO distinct attached Ethereum keystores (identical signature).
+    let ks = r#"{"version":3,"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46","kdf":"scrypt"}}"#;
+    let two_wallets = format!(
+        "From: ops@acme-corp.io\r\nSubject: wallets\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"W\"\r\n\r\n\
+         --W\r\nContent-Type: application/json\r\n\
+         Content-Disposition: attachment; filename=\"wallet1.json\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --W\r\nContent-Type: application/json\r\n\
+         Content-Disposition: attachment; filename=\"wallet2.json\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--W--\r\n",
+        b64(ks.as_bytes()),
+        b64(ks.as_bytes())
+    );
+    fs::write(dir.path().join("wallets.eml"), two_wallets).unwrap();
+
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let cfg = ScanConfig {
+        scan_archives: true,
+        ..Default::default()
+    };
+    let report = scan_path(dir.path(), &engine, &cfg).unwrap();
+    let paths: Vec<&str> = report.findings.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        paths.iter().any(|p| p.contains("prod_backup_archive.zip::prod.env")),
+        "forwarded RFC2231 zip attachment missed: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"wallets.eml::wallet1.json") && paths.contains(&"wallets.eml::wallet2.json"),
+        "both distinct wallet attachments must be reported: {paths:?}"
+    );
+}
+
+#[test]
+fn test_archive_budget_skips_truncated_entry() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = TempDir::new().unwrap();
+    let fake_ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    let zip_path = dir.path().join("tight.zip");
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("a.txt", opts).unwrap();
+        zip.write_all(&[b'a'; 80]).unwrap();
+        zip.start_file("b.txt", opts).unwrap();
+        // 200 bytes > remaining budget of 20 -> must be skipped, not scanned truncated.
+        zip.write_all(format!("k={fake_ghp}\n{}", "x".repeat(150)).as_bytes())
+            .unwrap();
+        zip.finish().unwrap();
+    }
+
+    let engine = RuleEngine::build(true, vec![]).unwrap();
+    let cfg = ScanConfig {
+        scan_archives: true,
+        max_archive_bytes: 100,
+        ..Default::default()
+    };
+    let report = scan_path(dir.path(), &engine, &cfg).unwrap();
+    assert!(report.findings.is_empty(), "truncated entry should not be scanned: {:?}", report.findings);
+    assert!(report.stats.files_skipped >= 1);
+}
+
+#[test]
+fn test_tui_multiline_seed_utf16_redaction_and_bulk_triage() {
+    use keyhound::tui::{SortOrder, TriageFilter, TriageStatus, TuiApp};
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Multi-line seed phrase file
+    let seed_path = dir.path().join("seed.txt");
+    fs::write(&seed_path, format!("intro\n{}\noutro\n", SEED12.replace(' ', "\n"))).unwrap();
+
+    // 2. UTF-16 LE file with BOM containing a GitHub PAT
+    let utf16_path = dir.path().join("win.ps1");
+    let fake_ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    let mut le = vec![0xFFu8, 0xFE];
+    le.extend(
+        format!("$env:GH = \"{fake_ghp}\"\r\n")
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes()),
+    );
+    fs::write(&utf16_path, &le).unwrap();
+
+    let engine = RuleEngine::build(false, vec![]).unwrap();
+    let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
+    assert_eq!(report.findings.len(), 2);
+
+    let mut app = TuiApp::new(report, dir.path().to_path_buf());
+    // Sort by Path: seed.txt then win.ps1
+    app.cycle_sort_order();
+    assert_eq!(app.sort_order, SortOrder::Path);
+    assert_eq!(app.report.findings[app.selected_finding_index().unwrap()].path, "seed.txt");
+
+    // Redact multi-line seed phrase in place!
+    app.redact_selected_in_place().unwrap();
+    let updated_seed = fs::read_to_string(&seed_path).unwrap();
+    assert_eq!(updated_seed, "intro\nabandon **** about\noutro\n");
+
+    // Filter to OpenOnly -> only win.ps1 remains!
+    app.cycle_triage_filter();
+    assert_eq!(app.triage_filter, TriageFilter::OpenOnly);
+    assert_eq!(app.filtered_indices.len(), 1);
+    assert_eq!(app.report.findings[app.selected_finding_index().unwrap()].path, "win.ps1");
+
+    // Redact UTF-16 LE file in place and verify BOM + UTF-16 encoding preserved!
+    app.redact_selected_in_place().unwrap();
+    let updated_le = fs::read(&utf16_path).unwrap();
+    assert!(updated_le.starts_with(&[0xFF, 0xFE]));
+    let decoded = keyhound::filter::decode_text(&updated_le).unwrap();
+    assert!(decoded.contains("[REDACTED]") && !decoded.contains(&fake_ghp));
+    assert!(app.filtered_indices.is_empty());
+
+    // Switch back to All -> both Cleaned
+    app.cycle_triage_filter(); // TriagedOnly
+    assert_eq!(app.filtered_indices.len(), 2);
+    assert!(app.statuses.iter().all(|&s| s == TriageStatus::Cleaned));
+}
+
+#[test]
+fn test_cli_rules_grouping_auto_baseline_config_and_hook() {
+    let bin = env!("CARGO_BIN_EXE_keyhound");
+
+    // 1. `keyhound rules --pii` prints each category header exactly once.
+    let rules_out = Command::new(bin).args(["rules", "--pii"]).output().unwrap();
+    assert!(rules_out.status.success());
+    let rules_txt = String::from_utf8(rules_out.stdout).unwrap();
+    assert_eq!(rules_txt.lines().filter(|l| *l == "SECRET").count(), 1);
+    assert_eq!(rules_txt.lines().filter(|l| *l == "FINANCIAL").count(), 1);
+    assert_eq!(rules_txt.lines().filter(|l| *l == "PII").count(), 1);
+
+    // 2. Auto-discovery of keyhound.toml, --save-baseline, auto-discovery of baseline, --no-baseline.
+    let dir = TempDir::new().unwrap();
+    let fake_ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+    fs::write(dir.path().join("app.env"), format!("GH={fake_ghp}\nCUSTOM=ACME_9xK2mP7qR4tV8wZ1bN5cD3fG\n")).unwrap();
+    fs::write(
+        dir.path().join("keyhound.toml"),
+        r#"
+[[rules]]
+id = "acme-auto-rule"
+description = "Auto-loaded rule"
+severity = "high"
+pattern = '\b(ACME_[A-Za-z0-9]{24})\b'
+secret_group = 1
+"#,
+    )
+    .unwrap();
+
+    // Auto-loads keyhound.toml -> finds both github-pat and acme-auto-rule.
+    let scan1 = Command::new(bin)
+        .args(["scan", dir.path().to_str().unwrap(), "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(scan1.status.success());
+    let r1: keyhound::model::ScanReport = serde_json::from_slice(&scan1.stdout).unwrap();
+    assert_eq!(r1.findings.len(), 2);
+
+    // --no-config skips keyhound.toml -> finds only github-pat.
+    let scan_nocfg = Command::new(bin)
+        .args(["scan", dir.path().to_str().unwrap(), "--no-config", "-f", "json"])
+        .output()
+        .unwrap();
+    let r_nc: keyhound::model::ScanReport = serde_json::from_slice(&scan_nocfg.stdout).unwrap();
+    assert_eq!(r_nc.findings.len(), 1);
+
+    // --save-baseline writes keyhound-baseline.json cleanly.
+    let save = Command::new(bin)
+        .args(["scan", dir.path().to_str().unwrap(), "--save-baseline"])
+        .output()
+        .unwrap();
+    assert!(save.status.success(), "{}", String::from_utf8_lossy(&save.stderr));
+    assert!(dir.path().join("keyhound-baseline.json").is_file());
+
+    // Subsequent scan auto-loads keyhound-baseline.json -> 0 findings, 2 baselined!
+    let scan2 = Command::new(bin)
+        .args(["scan", dir.path().to_str().unwrap(), "-f", "json", "--fail-on-findings"])
+        .output()
+        .unwrap();
+    assert!(scan2.status.success());
+    let r2: keyhound::model::ScanReport = serde_json::from_slice(&scan2.stdout).unwrap();
+    assert!(r2.findings.is_empty());
+    assert_eq!(r2.stats.baselined_count, 2);
+
+    // --no-baseline ignores keyhound-baseline.json -> 2 findings again!
+    let scan3 = Command::new(bin)
+        .args(["scan", dir.path().to_str().unwrap(), "--no-baseline", "-f", "json"])
+        .output()
+        .unwrap();
+    let r3: keyhound::model::ScanReport = serde_json::from_slice(&scan3.stdout).unwrap();
+    assert_eq!(r3.findings.len(), 2);
+
+    // 3. Explicit single-file scan on a default-excluded filename (Cargo.lock) scans it.
+    let lock_path = dir.path().join("Cargo.lock");
+    fs::write(&lock_path, format!("token = \"{fake_ghp}\"\n")).unwrap();
+    let lock_scan = Command::new(bin)
+        .args(["scan", lock_path.to_str().unwrap(), "--no-baseline", "-f", "json"])
+        .output()
+        .unwrap();
+    let r_lock: keyhound::model::ScanReport = serde_json::from_slice(&lock_scan.stdout).unwrap();
+    assert_eq!(r_lock.findings.len(), 1);
+
+    // 4. `keyhound hook install / status / uninstall` in an isolated repo.
+    let repo = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    // Override any global core.hooksPath on the host with a repo-local hooks path.
+    git(&["config", "core.hooksPath", ".git/hooks"]);
+
+    let install = Command::new(bin)
+        .args(["hook", "install", repo.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{}", String::from_utf8_lossy(&install.stderr));
+    let hook_file = repo.path().join(".git/hooks/pre-commit");
+    assert!(hook_file.is_file());
+
+    let status = Command::new(bin)
+        .args(["hook", "status", repo.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("installed"));
+
+    let uninstall = Command::new(bin)
+        .args(["hook", "uninstall", repo.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(uninstall.status.success());
+    assert!(!hook_file.exists());
+
+    // Refuse to overwrite a custom non-keyhound hook without --force.
+    fs::write(&hook_file, "#!/bin/sh\necho custom\n").unwrap();
+    let refused = Command::new(bin)
+        .args(["hook", "install", repo.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(fs::read_to_string(&hook_file).unwrap().contains("echo custom"));
+}

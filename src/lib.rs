@@ -1,10 +1,12 @@
 pub mod archive;
+mod content;
 pub mod entropy;
 pub mod filter;
 pub mod git;
 pub mod mail;
 pub mod model;
 pub mod output;
+mod preview;
 pub mod rules;
 pub mod scanner;
 pub mod tui;

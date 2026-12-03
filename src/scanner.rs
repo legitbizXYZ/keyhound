@@ -1,23 +1,31 @@
 use crate::archive::{detect_archive_kind, scan_archive};
-use crate::entropy::{char_class_count, shannon_entropy};
-use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader};
+use crate::content::{whole_file_span, Confirm};
+use crate::entropy::{char_class_count, is_hex, shannon_entropy};
+use crate::git::tracked_but_ignored;
+use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader, MailScanResult};
 use crate::filter::{
-    decode_text, has_inline_ignore, is_default_skipped_path, is_likely_placeholder, Allowlist,
+    decode_text, has_inline_ignore, is_default_skipped_path, is_likely_placeholder_full, Allowlist,
 };
 use crate::model::{
-    compute_finding_fingerprint, make_line_preview, redact_seed_phrase, redact_sensitive, Baseline, CommitInfo,
-    Finding, ScanReport, ScanStats, Severity,
+    compute_finding_fingerprint, content_digest, redact_email, redact_seed_phrase,
+    redact_sensitive, Baseline, CommitInfo, Finding, RuleCategory, ScanProgress, ScanReport,
+    ScanStats, Severity, Unscanned,
 };
-use crate::rules::{RuleEngine, ScanMode};
+use crate::output::human_size;
+use crate::preview::{
+    collapse_whitespace, find_copies, head, merge_redactions, render_around, tail, Redaction,
+};
+use crate::rules::{RuleEngine, RuleSpec, ScanMode};
 use crate::validators;
 use anyhow::Result;
 use ignore::{WalkBuilder, WalkState};
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub struct ScanConfig {
@@ -36,6 +44,116 @@ pub struct ScanConfig {
     pub baseline: Baseline,
     /// Optional key for HMAC fingerprints of PII / financial findings.
     pub fingerprint_key: Option<Vec<u8>>,
+    /// Maps displayed paths to project-root-relative ones (see [`PathRemap`]).
+    pub path_remap: Option<PathRemap>,
+    /// Report baselined findings instead of dropping them (the TUI shows them as
+    /// ignored so they can be reviewed).
+    pub keep_baselined: bool,
+    /// What the current scan saw but did not report.
+    pub tally: Tally,
+    /// Optional live progress sink for CLI/TUI progress bars.
+    pub progress: Option<Arc<ScanProgress>>,
+}
+
+/// What a scan recognised but did not report, so that a clean verdict can say so.
+/// Entries are unique per finding / file, however often they are met in history.
+#[derive(Debug, Default)]
+pub struct Tally {
+    suppressed: Mutex<HashSet<String>>,
+    allowlisted: Mutex<HashSet<String>>,
+}
+
+impl Tally {
+    pub(crate) fn reset(&self) {
+        self.suppressed.lock().unwrap().clear();
+        self.allowlisted.lock().unwrap().clear();
+    }
+
+    /// Findings silenced by an inline marker.
+    pub fn suppressed(&self) -> usize {
+        self.suppressed.lock().unwrap().len()
+    }
+
+    /// Files and values skipped by the allowlist.
+    pub fn allowlisted(&self) -> usize {
+        self.allowlisted.lock().unwrap().len()
+    }
+}
+
+/// Rewrites a displayed path to its project-root-relative form. Fingerprints and
+/// path allowlists use that form, so `scan .`, `scan src`, `scan src/a.rs` and
+/// `git` all agree on the same finding and share one baseline.
+#[derive(Debug, Clone)]
+pub struct PathRemap {
+    pub strip: String,
+    pub prepend: String,
+}
+
+impl ScanConfig {
+    /// The project-root-relative form of a displayed path.
+    pub fn canonical_path<'p>(&self, display: &'p str) -> Cow<'p, str> {
+        match &self.path_remap {
+            Some(m) => match display.strip_prefix(m.strip.as_str()) {
+                Some(rest) => Cow::Owned(format!("{}{rest}", m.prepend)),
+                None => Cow::Borrowed(display),
+            },
+            None => Cow::Borrowed(display),
+        }
+    }
+
+    /// True when an allowlist path pattern matches either form of the path. Recorded
+    /// in the tally.
+    pub fn is_path_allowed(&self, display: &str) -> bool {
+        let allowed = self.allowlist.is_path_allowed(display)
+            || (self.path_remap.is_some()
+                && self.allowlist.is_path_allowed(&self.canonical_path(display)));
+        if allowed {
+            self.tally_allowed_path(display);
+        }
+        allowed
+    }
+
+    pub(crate) fn tally_allowed_path(&self, display: &str) {
+        self.tally
+            .allowlisted
+            .lock()
+            .unwrap()
+            .insert(format!("path:{display}"));
+    }
+
+    /// True when the baseline accepts this finding.
+    pub fn is_baselined(&self, f: &Finding) -> bool {
+        if self.baseline.fingerprints.is_empty() {
+            return false;
+        }
+        if self.baseline.contains(&f.fingerprint) {
+            return true;
+        }
+        // Baselines written before paths were project-relative hashed the displayed path.
+        // They also accepted any content for whole-file findings, which is not carried over.
+        self.path_remap.is_some()
+            && f.raw_content.is_none()
+            && self.baseline.contains(&compute_finding_fingerprint(
+                &f.rule_id,
+                &f.path,
+                &f.raw_secret,
+                &f.redacted_secret,
+                f.category,
+                self.fingerprint_key.as_deref(),
+            ))
+    }
+
+    /// Drops baselined findings, returning how many were dropped. Runs last, after
+    /// all deduplication: filtering earlier would let a duplicate of an accepted
+    /// finding (e.g. the decoded copy of an email body) resurface as a new one.
+    pub(crate) fn apply_baseline(&self, findings: &mut Vec<Finding>) -> usize {
+        if self.keep_baselined {
+            return 0;
+        }
+        let before = findings.len();
+        findings.retain(|f| !self.is_baselined(f));
+        before - findings.len()
+    }
 }
 
 impl Default for ScanConfig {
@@ -54,25 +172,36 @@ impl Default for ScanConfig {
             allowlist: Allowlist::default(),
             baseline: Baseline::default(),
             fingerprint_key: None,
+            path_remap: None,
+            keep_baselined: false,
+            tally: Tally::default(),
+            progress: None,
         }
     }
 }
 
-/// Lines longer than this are scanned in overlapping windows instead of whole.
-const LINE_CHUNK_LEN: usize = 32_768;
-/// Overlap between consecutive windows; secrets shorter than this that straddle a
-/// window boundary are still found in full.
-const LINE_CHUNK_OVERLAP: usize = 4_096;
-
+/// A rule match that passed its validators.
 struct Candidate<'a> {
     rule_idx: usize,
     start: usize,
     end: usize,
     secret: &'a str,
     entropy: f64,
+    /// Accepted by the config's secret allowlist.
+    allowlisted: bool,
 }
 
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+/// A [`Candidate`] located in the original text. Every hit takes part in redaction
+/// and in deciding which of several overlapping hits is the precise one; only some
+/// are reported.
+struct Hit<'a> {
+    cand: Candidate<'a>,
+    whole_buffer: bool,
+    /// On a line carrying an inline suppression: never reported.
+    suppressed: bool,
+}
+
+pub(crate) fn floor_char_boundary(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
         i -= 1;
@@ -80,14 +209,17 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
     i
 }
 
-/// Returns the slice of a candidate that placeholder heuristics should inspect.
-/// For connection URIs only the `user:password` userinfo matters: words like
-/// "example" or "todo" in the host or database name must not suppress a real
-/// credential.
-fn placeholder_subject<'a>(rule_id: &str, secret: &'a str) -> &'a str {
+/// The part of a candidate that is actually secret. For connection URIs that is the
+/// `user:password` userinfo: words like "example" in the host or database name must
+/// not suppress a real credential, and a long dull name must not dilute its entropy.
+fn secret_part<'a>(rule_id: &str, secret: &'a str) -> &'a str {
     if rule_id == "database-connection-uri" {
-        if let Some(after_scheme) = secret.split_once("://").map(|(_, r)| r) {
-            if let Some((userinfo, _)) = after_scheme.rsplit_once('@') {
+        if let Some((_, after_scheme)) = secret.split_once("://") {
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(after_scheme);
+            if let Some((userinfo, _)) = authority.rsplit_once('@') {
                 return userinfo;
             }
         }
@@ -95,43 +227,65 @@ fn placeholder_subject<'a>(rule_id: &str, secret: &'a str) -> &'a str {
     secret
 }
 
-/// `offset` is where `segment` starts in the full line; `more_after` is true when
-/// the line continues past the segment's end. A match touching a window edge that
-/// is not a real line edge may be a truncated token; the overlapping neighbouring
-/// window sees it whole, so it is dropped here.
-fn collect_candidates<'a>(
-    segment: &'a str,
-    offset: usize,
-    more_after: bool,
-    engine: &RuleEngine,
-    cfg: &ScanConfig,
-    mode: ScanMode,
-    out: &mut Vec<Candidate<'a>>,
-) {
-    let matched_indices = engine.regex_set.matches(segment);
-    if !matched_indices.matched_any() {
-        return;
+/// What the built-in generic rule accepts besides its fixed entropy floor and
+/// character classes, both of which are out of reach for these shapes:
+/// * hex keys (at most 4.0 bits, two classes),
+/// * 16-18 character passwords (at most `log2(len)`, about 4.0-4.2 bits), judged
+///   relative to their length and only when no dictionary word gives them away.
+fn generic_exception(spec: &RuleSpec, secret: &str, entropy: f64) -> bool {
+    const WORDS: &[&str] = &[
+        "pass", "secret", "test", "admin", "qwerty", "welcome", "sample", "default", "user",
+        "login", "token", "key",
+    ];
+    if spec.id != "generic-high-entropy-secret" {
+        return false;
     }
-    collect_matched(segment, offset, more_after, engine, cfg, mode, matched_indices.iter(), out);
+    if is_hex(secret) && secret.len() >= 32 {
+        return entropy >= 3.0;
+    }
+    let lower = secret.to_ascii_lowercase();
+    secret.len() <= 18
+        && entropy >= 0.9 * (secret.len() as f64).log2()
+        && spec.min_char_classes.is_none_or(|n| char_class_count(secret) >= n)
+        && !WORDS.iter().any(|w| lower.contains(w))
 }
 
-/// Collects candidates for the given matched rule indices (indices into `engine.rules`).
-#[allow(clippy::too_many_arguments)]
+/// Rules that recognise a credential by where it stands rather than by what it looks
+/// like. When a provider rule recognises the same value, that finding is the precise
+/// one, and the only one reported.
+fn is_contextual_rule(spec: &RuleSpec) -> bool {
+    matches!(
+        spec.id.as_str(),
+        "git-credentials-url" | "npmrc-authtoken" | "bearer-token-header" | "netrc-password"
+    )
+}
+
+/// True for rules whose captured value is a file/format header or signature
+/// rather than an inline secret token (PEM/PuTTY headers, password exports,
+/// keystores, MetaMask vaults, GCP service-account JSON).
+pub(crate) fn is_signature_rule(spec: &RuleSpec) -> bool {
+    spec.preview_match_only || matches!(spec.id.as_str(), "private-key-pem" | "putty-private-key")
+}
+
+/// Collects the candidates of the given rules (indices into `engine.rules`) that
+/// apply to `mode`.
+///
+/// Candidates below `--min-severity` and allowlisted ones are kept: they are not
+/// reported, but they still decide what a reported finding may show.
 fn collect_matched<'a>(
     segment: &'a str,
-    offset: usize,
-    more_after: bool,
     engine: &RuleEngine,
     cfg: &ScanConfig,
     mode: ScanMode,
     rule_indices: impl Iterator<Item = usize>,
     out: &mut Vec<Candidate<'a>>,
 ) {
+    let confirm = Confirm::new(segment);
     for idx in rule_indices {
         let compiled = &engine.rules[idx];
         let spec = &compiled.spec;
 
-        if spec.severity < cfg.min_severity || spec.scan_mode != mode {
+        if spec.scan_mode != mode {
             continue;
         }
 
@@ -143,42 +297,48 @@ fn collect_matched<'a>(
                 Some(m) => m,
                 None => continue,
             };
-            let whole = caps.get(0).expect("group 0 always participates");
-            if (offset > 0 && whole.start() == 0) || (more_after && whole.end() == segment.len()) {
+            let secret = m.as_str();
+            let (match_start, match_end) = caps
+                .get(0)
+                .map_or((m.start(), m.end()), |whole| (whole.start(), whole.end()));
+            if !confirm.confirms(&spec.id, match_start, match_end) {
                 continue;
             }
-            let secret = m.as_str();
 
             // Seed phrases: the match is only a run of lowercase words; emit one
             // candidate per valid mnemonic found inside it (exact sub-span).
             if spec.validator == Some(validators::ValidatorKind::Bip39Mnemonic) {
                 for (s, e) in validators::find_bip39(secret) {
                     let sub = &secret[s..e];
-                    if cfg.allowlist.is_secret_allowed(sub) {
-                        continue;
-                    }
                     out.push(Candidate {
                         rule_idx: idx,
-                        start: offset + m.start() + s,
-                        end: offset + m.start() + e,
+                        start: m.start() + s,
+                        end: m.start() + e,
                         secret: sub,
                         entropy: shannon_entropy(sub),
+                        allowlisted: cfg.allowlist.is_secret_allowed(sub),
                     });
                 }
                 continue;
             }
 
-            if spec.id != "private-key-pem"
-                && spec.id != "crypto-seed-phrase"
-                && is_likely_placeholder(placeholder_subject(&spec.id, secret))
-            {
-                continue;
+            let subject = secret_part(&spec.id, secret);
+            if !is_signature_rule(spec) {
+                let reject_plain_urls = spec.is_generic || is_contextual_rule(spec);
+                let checksum_numeric = matches!(
+                    spec.validator,
+                    Some(
+                        validators::ValidatorKind::Iban
+                            | validators::ValidatorKind::UsRouting
+                            | validators::ValidatorKind::LuhnCard
+                    )
+                );
+                if is_likely_placeholder_full(subject, reject_plain_urls, checksum_numeric) {
+                    continue;
+                }
             }
             // `sk-ant-...` keys also satisfy the broad OpenAI `sk-` pattern.
             if spec.id == "openai-api-key" && secret.starts_with("sk-ant-") {
-                continue;
-            }
-            if cfg.allowlist.is_secret_allowed(secret) {
                 continue;
             }
             if let Some(validator_kind) = spec.validator {
@@ -187,28 +347,65 @@ fn collect_matched<'a>(
                 }
             }
             let entropy = shannon_entropy(secret);
-            if let Some(min_ent) = spec.min_entropy {
-                if entropy < min_ent {
-                    continue;
-                }
-            }
-            if let Some(min_classes) = spec.min_char_classes {
-                if char_class_count(secret) < min_classes {
-                    continue;
-                }
+            let random_enough = spec
+                .min_entropy
+                .is_none_or(|min| entropy.max(shannon_entropy(subject)) >= min)
+                && spec
+                    .min_char_classes
+                    .is_none_or(|min| char_class_count(secret) >= min);
+            if !random_enough && !generic_exception(spec, secret, entropy) {
+                continue;
             }
             out.push(Candidate {
                 rule_idx: idx,
-                start: offset + m.start(),
-                end: offset + m.end(),
+                start: m.start(),
+                end: m.end(),
                 secret,
                 entropy,
+                allowlisted: cfg.allowlist.is_secret_allowed(secret),
             });
         }
     }
 }
 
-/// Scans a single line of text and appends any matching findings to `out`.
+/// Byte offsets of line starts, plus per-line slicing without the line terminator.
+struct LineIndex<'t> {
+    text: &'t str,
+    starts: Vec<usize>,
+}
+
+impl<'t> LineIndex<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            starts: compute_line_starts(text),
+        }
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        match self.starts.binary_search(&offset) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        }
+    }
+
+    /// `(start, end)` of line `i`, excluding its `\n` / `\r\n`.
+    fn bounds(&self, i: usize) -> (usize, usize) {
+        let start = self.starts[i];
+        let end = self
+            .starts
+            .get(i + 1)
+            .map_or(self.text.len(), |&n| n - 1)
+            .max(start);
+        let line = &self.text[start..end];
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        (start, start + line.len())
+    }
+}
+
+/// Scans a single line of text with the per-line rules and appends any matching
+/// findings to `out`.
 pub fn scan_line(
     line: &str,
     line_num: usize,
@@ -218,159 +415,461 @@ pub fn scan_line(
     cfg: &ScanConfig,
     out: &mut Vec<Finding>,
 ) {
+    let mut hits = Vec::new();
+    collect_line_hits(line, 0, engine, cfg, &mut hits);
+    emit_findings(hits, line, None, Some(&[line_num]), path_str, commit, engine, cfg, out);
+}
+
+/// Collects the per-line hits of one line that starts at byte `base` of the buffer.
+fn collect_line_hits<'a>(
+    line: &'a str,
+    base: usize,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    hits: &mut Vec<Hit<'a>>,
+) {
     if line.is_empty() {
         return;
     }
-
     let mut cands: Vec<Candidate> = Vec::new();
-    if line.len() <= LINE_CHUNK_LEN {
-        collect_candidates(line, 0, false, engine, cfg, ScanMode::PerLine, &mut cands);
-    } else {
-        let mut start = 0;
-        loop {
-            let end = floor_char_boundary(line, start + LINE_CHUNK_LEN);
-            collect_candidates(&line[start..end], start, end < line.len(), engine, cfg, ScanMode::PerLine, &mut cands);
-            if end >= line.len() {
-                break;
-            }
-            let next = floor_char_boundary(line, end - LINE_CHUNK_OVERLAP);
-            start = if next > start { next } else { end };
-        }
-        // Windows overlap, so the same match can be seen twice.
-        let mut seen = HashSet::new();
-        cands.retain(|c| seen.insert((c.rule_idx, c.start, c.end)));
-    }
+    let matched = engine.regex_set.matches(line);
+    let rules = matched
+        .iter()
+        .map(|i| engine.per_line_indices[i])
+        .chain(engine.solo_indices.iter().copied());
+    collect_matched(line, engine, cfg, ScanMode::PerLine, rules, &mut cands);
     // Checked only once something matched: it lowercases the line, which is far
     // more expensive than the regex prefilter on the (overwhelmingly common)
     // lines without hits.
-    if cands.is_empty() || has_inline_ignore(line) {
-        return;
-    }
-
-    emit_findings(cands, path_str, commit, engine, cfg, out, |c| {
-        Some((line_num, line[..c.start].chars().count() + 1, line))
-    });
+    let suppressed = !cands.is_empty() && has_inline_ignore(line);
+    hits.extend(cands.into_iter().map(|mut c| {
+        c.start += base;
+        c.end += base;
+        Hit {
+            cand: c,
+            whole_buffer: false,
+            suppressed,
+        }
+    }));
 }
 
-/// Turns candidates into findings. `locate` maps a candidate to
-/// `(line number, column, line text used for the preview)`, or `None` to drop it.
-fn emit_findings<'t>(
-    mut cands: Vec<Candidate>,
+/// What a finding shows instead of its value.
+fn redacted_form(spec: &RuleSpec, secret: &str) -> String {
+    if is_signature_rule(spec) {
+        secret.to_string()
+    } else if spec.validator == Some(validators::ValidatorKind::Bip39Mnemonic) {
+        redact_seed_phrase(secret)
+    } else if spec.validator == Some(validators::ValidatorKind::Email) {
+        redact_email(secret)
+    } else {
+        redact_sensitive(secret, spec.category)
+    }
+}
+
+/// Cap on same-line fallback key-body scanning when no validated block was found.
+const PEM_BODY_LIMIT: usize = 16 * 1024;
+
+/// Key material following a PEM or PuTTY header that should be hidden in previews.
+/// Uses the validated `block` from `whole_file_span` when available (handling
+/// multi-line, truncated, `\n`-escaped, and `.ppk` bodies without over-redacting
+/// unrelated code), falling back to same-line material for short inline PEM pastes.
+fn key_body_span(
+    rule_id: &str,
+    text: &str,
+    header_end: usize,
+    block: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let end = match block {
+        Some((_, block_end)) if block_end > header_end => {
+            if rule_id == "private-key-pem" {
+                text[header_end..block_end]
+                    .rfind("-----END")
+                    .map_or(block_end, |i| header_end + i)
+            } else {
+                block_end
+            }
+        }
+        _ if rule_id == "private-key-pem" => {
+            let limit = floor_char_boundary(text, header_end + PEM_BODY_LIMIT);
+            let tail = &text[header_end..limit];
+            let stop = tail.find("-----").unwrap_or(tail.len());
+            let end_rel = tail[..stop].find('\n').unwrap_or(stop);
+            header_end + end_rel
+        }
+        _ => return None,
+    };
+    let body = &text[header_end..end];
+    let start = header_end + (body.len() - body.trim_start().len());
+    (start < end).then_some((start, end))
+}
+
+/// Builds merged redaction spans for every recognised value, its copies anywhere in
+/// `text`, and any inline/multi-line PEM or PuTTY key bodies.
+fn build_redaction_spans<'a>(
+    text: &str,
+    hits: &[Hit<'a>],
+    redacted: &'a [String],
+    blocks: &[Option<(usize, usize)>],
+    engine: &RuleEngine,
+) -> Vec<Redaction<'a>> {
+    let spec_of = |h: &Hit| &engine.rules[h.cand.rule_idx].spec;
+    let hidden = || {
+        hits.iter()
+            .zip(redacted)
+            .filter(|(h, _)| !is_signature_rule(spec_of(h)) && !h.cand.allowlisted)
+    };
+    let matches = hidden().map(|(h, r)| Redaction {
+        start: h.cand.start,
+        end: h.cand.end,
+        with: r.as_str(),
+    });
+    // Copies of any of these values, anywhere in the buffer. Very short ones (only
+    // possible with custom rules) would match everywhere.
+    let mut seen = HashSet::new();
+    let values: Vec<(&str, &str)> = hidden()
+        .filter(|(h, _)| h.cand.secret.len() >= 4 && seen.insert(h.cand.secret))
+        .map(|(h, r)| (h.cand.secret, r.as_str()))
+        .collect();
+    let copies = find_copies(text, &values);
+    let key_bodies = hits
+        .iter()
+        .zip(blocks)
+        .filter(|(h, _)| {
+            !h.cand.allowlisted
+                && matches!(
+                    spec_of(h).id.as_str(),
+                    "private-key-pem" | "putty-private-key"
+                )
+        })
+        .filter_map(|(h, &block)| key_body_span(&spec_of(h).id, text, h.cand.end, block))
+        .map(|(start, end)| Redaction {
+            start,
+            end,
+            with: "****",
+        });
+    merge_redactions(matches.chain(copies).chain(key_bodies).collect())
+}
+
+/// Sorted, merged byte ranges supporting overlap queries.
+struct Intervals(Vec<(usize, usize)>);
+
+impl Intervals {
+    fn new(mut v: Vec<(usize, usize)>) -> Self {
+        v.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+        for (s, e) in v {
+            match out.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => out.push((s, e)),
+            }
+        }
+        Self(out)
+    }
+
+    fn overlaps(&self, s: usize, e: usize) -> bool {
+        let i = self.0.partition_point(|&(_, end)| end <= s);
+        self.0.get(i).is_some_and(|&(start, _)| start < e)
+    }
+}
+
+/// Decides which of several rules recognising the same value reports it: one secret is
+/// one finding, from the most precise rule.
+struct Precedence {
+    specific: Intervals,
+    secrets: Intervals,
+    providers: Intervals,
+    accounts: Intervals,
+}
+
+impl Precedence {
+    fn new(
+        engine: &RuleEngine,
+        cfg: &ScanConfig,
+        hits: &[Hit],
+        blocks: &[Option<(usize, usize)>],
+        include_filtered: bool,
+    ) -> Self {
+        let spec_of = |h: &Hit| &engine.rules[h.cand.rule_idx].spec;
+        let counts = |h: &Hit| {
+            (include_filtered || (!h.suppressed && !h.cand.allowlisted))
+                && spec_of(h).severity >= cfg.min_severity
+        };
+        let spans = |want: &dyn Fn(&RuleSpec) -> bool| {
+            Intervals::new(
+                hits.iter()
+                    .filter(|h| counts(h) && want(spec_of(h)))
+                    .map(|h| (h.cand.start, h.cand.end))
+                    .collect(),
+            )
+        };
+        let value = |s: &RuleSpec| s.category == RuleCategory::Secret && !is_signature_rule(s);
+        Self {
+            // PII rules never supersede generic secret assignments (prevents mutual
+            // annihilation with email-address and avoids PII hiding real passwords).
+            specific: spans(&|s| !s.is_generic && s.category != RuleCategory::Pii),
+            secrets: spans(&value),
+            providers: spans(&|s| value(s) && !s.is_generic && !is_contextual_rule(s)),
+            accounts: Intervals::new(
+                hits.iter()
+                    .zip(blocks)
+                    .filter(|(h, _)| counts(h) && spec_of(h).id == "gcp-service-account-json")
+                    .filter_map(|(_, block)| *block)
+                    .collect(),
+            ),
+        }
+    }
+
+    fn supersedes(&self, spec: &RuleSpec, (s, e): (usize, usize)) -> bool {
+        let is_email = spec.category == RuleCategory::Pii
+            && spec.validator == Some(validators::ValidatorKind::Email);
+        // A generic match overlapping a specific one is noise; `user:pass@host` is not
+        // an email address; a provider rule beats a guess from context; a service
+        // account's private key is part of it.
+        (spec.is_generic && self.specific.overlaps(s, e))
+            || (is_email && self.secrets.overlaps(s, e))
+            || (is_contextual_rule(spec) && self.providers.overlaps(s, e))
+            || (spec.id == "private-key-pem" && self.accounts.overlaps(s, e))
+    }
+}
+
+/// Longest per-line preview, in characters.
+const LINE_PREVIEW_MAX: usize = 160;
+/// Context kept on each side of a whole-buffer match in its preview, in characters.
+const PREVIEW_CONTEXT: usize = 60;
+
+/// Turns hits into findings.
+///
+/// Redaction is computed once, from every hit in the buffer (all severities, all
+/// scan modes, suppressed and superseded ones included), and filtering happens
+/// afterwards: a preview must never show a value keyhound recognised.
+#[allow(clippy::too_many_arguments)]
+fn emit_findings(
+    mut hits: Vec<Hit>,
+    text: &str,
+    lines: Option<&LineIndex>,
+    line_numbers: Option<&[usize]>,
     path_str: &str,
     commit: Option<&CommitInfo>,
     engine: &RuleEngine,
     cfg: &ScanConfig,
     out: &mut Vec<Finding>,
-    locate: impl Fn(&Candidate) -> Option<(usize, usize, &'t str)>,
 ) {
-    // A generic heuristic match that overlaps a specific rule's match on the same
-    // span is noise: keep only the specific one.
-    let specific_spans: Vec<(usize, usize)> = cands
-        .iter()
-        .filter(|c| !engine.rules[c.rule_idx].spec.is_generic)
-        .map(|c| (c.start, c.end))
-        .collect();
-    cands.retain(|c| {
-        !engine.rules[c.rule_idx].spec.is_generic
-            || !specific_spans
-                .iter()
-                .any(|&(s, e)| c.start < e && s < c.end)
-    });
+    if hits.is_empty() {
+        return;
+    }
+    hits.sort_by_key(|h| (h.cand.start, h.cand.rule_idx));
+    let spec_of = |h: &Hit| &engine.rules[h.cand.rule_idx].spec;
+    let span_of = |h: &Hit| (h.cand.start, h.cand.end);
+    let reportable = |h: &Hit| spec_of(h).severity >= cfg.min_severity;
+    // What each whole-file finding stands for. A signature inside the previous block of
+    // the same rule (a repeated header row, a nested object) is part of that finding.
+    let mut block_end: HashMap<usize, usize> = HashMap::new();
+    let mut blocks: Vec<Option<(usize, usize)>> = Vec::with_capacity(hits.len());
+    let mut nested: Vec<bool> = Vec::with_capacity(hits.len());
+    for h in &hits {
+        let inside = block_end
+            .get(&h.cand.rule_idx)
+            .is_some_and(|&end| h.cand.start < end);
+        let block = if inside || !is_signature_rule(spec_of(h)) {
+            None
+        } else {
+            whole_file_span(&spec_of(h).id, text, h.cand.start, h.cand.end)
+        };
+        if let Some((_, end)) = block {
+            block_end.insert(h.cand.rule_idx, end);
+        }
+        blocks.push(block);
+        nested.push(inside);
+    }
 
-    let redactions: Vec<String> = cands
+    // A reported hit only yields to other reported hits; a suppressed or allowlisted
+    // one yields to any hit so it is counted once.
+    let among_reported = Precedence::new(engine, cfg, &hits, &blocks, false);
+    let among_all = Precedence::new(engine, cfg, &hits, &blocks, true);
+    let superseded = |h: &Hit| {
+        let p = if h.suppressed || h.cand.allowlisted {
+            &among_all
+        } else {
+            &among_reported
+        };
+        p.supersedes(spec_of(h), span_of(h))
+    };
+
+    let redacted: Vec<String> = hits
         .iter()
-        .map(|c| {
-            let spec = &engine.rules[c.rule_idx].spec;
-            if spec.id == "private-key-pem" {
-                c.secret.to_string()
-            } else if spec.id == "crypto-seed-phrase" {
-                redact_seed_phrase(c.secret)
-            } else {
-                redact_sensitive(c.secret, spec.category)
-            }
-        })
+        .map(|h| redacted_form(spec_of(h), h.cand.secret))
         .collect();
-    let replacement_pairs: Vec<(&str, &str)> = if cfg.redact {
-        cands
-            .iter()
-            .zip(&redactions)
-            .map(|(c, r)| (c.secret, r.as_str()))
-            .collect()
+    let spans = if cfg.redact {
+        build_redaction_spans(text, &hits, &redacted, &blocks, engine)
     } else {
         Vec::new()
     };
+    // Password exports, wallets, service-account keys: the rows around any other
+    // finding in such a file are themselves secrets no rule matches individually.
+    let sensitive_file = hits.iter().any(|h| spec_of(h).preview_match_only);
 
-    for (c, redacted) in cands.iter().zip(redactions.iter()) {
-        let spec = &engine.rules[c.rule_idx].spec;
-        let fingerprint = compute_finding_fingerprint(
-            &spec.id,
-            path_str,
-            c.secret,
-            redacted,
-            spec.category,
-            cfg.fingerprint_key.as_deref(),
-        );
-        if cfg.baseline.contains(&fingerprint) {
+    let mut column_cache = (0usize, 0usize, 0usize); // (line start, offset, chars before it)
+    for (i, h) in hits.iter().enumerate() {
+        let spec = spec_of(h);
+        if !reportable(h) || nested[i] || superseded(h) {
             continue;
         }
-        let Some((line_num, column, line)) = locate(c) else {
+        let (start, end) = span_of(h);
+        let raw_content = blocks[i].map(|(s, e)| text[s..e].to_string());
+        let fingerprint = finding_fingerprint(
+            spec,
+            cfg,
+            path_str,
+            h.cand.secret,
+            &redacted[i],
+            raw_content.as_deref(),
+        );
+        if h.suppressed {
+            cfg.tally.suppressed.lock().unwrap().insert(fingerprint);
             continue;
+        }
+        if h.cand.allowlisted {
+            cfg.tally.allowlisted.lock().unwrap().insert(fingerprint);
+            continue;
+        }
+        let (li, (ls, le)) = match lines {
+            Some(l) => {
+                let li = l.line_of(start);
+                (li, l.bounds(li))
+            }
+            None => (0, (0, text.len())),
         };
-        let line_preview = make_line_preview(line, c.secret, &replacement_pairs);
+        // Incremental so many findings on one huge line don't rescan it each time.
+        let (from, base) = if column_cache.0 == ls && (ls..=start).contains(&column_cache.1) {
+            (column_cache.1, column_cache.2)
+        } else {
+            (ls, 0)
+        };
+        let before = base + text[from..start].chars().count();
+        column_cache = (ls, start, before);
+
+        let preview = |redact: bool| -> String {
+            if spec.preview_match_only {
+                return h.cand.secret.to_string();
+            }
+            if redact && sensitive_file && !is_signature_rule(spec) {
+                return redacted[i].clone();
+            }
+            let spans: &[Redaction] = if redact { &spans } else { &[] };
+            if h.whole_buffer {
+                // Generous, because collapsing whitespace shortens it.
+                let r = render_around(text, (0, text.len()), (start, end), spans, 8 * PREVIEW_CONTEXT);
+                let (left, right) = (collapse_whitespace(&r.left), collapse_whitespace(&r.right));
+                return format!(
+                    "{}{}{}",
+                    tail(&left, PREVIEW_CONTEXT),
+                    collapse_whitespace(&r.value),
+                    head(&right, PREVIEW_CONTEXT)
+                )
+                .trim()
+                .to_string();
+            }
+            let (rs, re) = trim_region(text, (ls, le));
+            let region = (rs.min(start), re.max(end));
+            let mut r = render_around(text, region, (start, end), spans, LINE_PREVIEW_MAX);
+            let len = |s: &str| s.chars().count();
+            let whole = !r.more_left && !r.more_right;
+            if !whole || len(&r.left) + len(&r.value) + len(&r.right) > LINE_PREVIEW_MAX {
+                let ctx = LINE_PREVIEW_MAX.saturating_sub(len(&r.value)) / 2;
+                r.more_left |= len(&r.left) > ctx;
+                r.more_right |= len(&r.right) > ctx;
+                r.left = tail(&r.left, ctx).to_string();
+                r.right = head(&r.right, ctx).to_string();
+            }
+            let dots = |more: bool| if more { "..." } else { "" };
+            format!("{}{}{}{}{}", dots(r.more_left), r.left, r.value, r.right, dots(r.more_right))
+        };
+        let raw_preview = preview(false);
+        let line_preview = if cfg.redact {
+            preview(true)
+        } else {
+            raw_preview.clone()
+        };
+
         out.push(Finding {
             rule_id: spec.id.clone(),
             category: spec.category,
             description: spec.description.clone(),
             severity: spec.severity,
             path: path_str.to_string(),
-            line: line_num,
-            column,
+            line: line_numbers
+                .and_then(|nums| nums.get(li).copied())
+                .unwrap_or(li + 1),
+            column: before + 1,
             secret: if cfg.redact {
-                redacted.clone()
+                redacted[i].clone()
             } else {
-                c.secret.to_string()
+                h.cand.secret.to_string()
             },
-            redacted_secret: redacted.clone(),
-            raw_secret: c.secret.to_string(),
+            redacted_secret: redacted[i].clone(),
+            raw_secret: h.cand.secret.to_string(),
+            signature_only: is_signature_rule(spec),
             line_preview,
-            entropy: (c.entropy * 100.0).round() / 100.0,
+            raw_preview,
+            content: raw_content.clone().filter(|_| !cfg.redact),
+            raw_content,
+            entropy: (h.cand.entropy * 100.0).round() / 100.0,
             fingerprint,
             commit: commit.cloned(),
         });
     }
 }
 
-/// Scans an in-memory text buffer.
-///
-/// Two passes. Pass 1 runs the whole buffer through the full `RegexSet`; each
-/// matching PerLine rule locates its candidates and only the lines those
-/// candidates touch are scanned with the full per-line logic. Pass 2 (only when
-/// the engine has `ScanMode::WholeBuffer` rules) normalizes whitespace and runs a
-/// dedicated whole-buffer-only `RegexSet`; the normalized copy is built only if
-/// the raw buffer isn't rejected up front, and only the WholeBuffer rules are
-/// evaluated against it. Files with no match in either pass yield no findings.
-///
-/// This is exact: any per-line match is also a whole-buffer match (`\n` is a
-/// non-word character, so boundaries agree), and every line a whole-buffer match
-/// spans is re-scanned, so a multi-line match can't hide a single-line one.
-pub fn scan_text(
-    text: &str,
-    path_str: &str,
-    engine: &RuleEngine,
+/// The fingerprint of a finding. For keys and wallets it covers the content as well as
+/// the signature, so a baseline accepts that key and not whatever replaces it. Rows of
+/// a password export are low-entropy text a shared fingerprint could be brute-forced
+/// back to, so they only count under a fingerprint key.
+fn finding_fingerprint(
+    spec: &RuleSpec,
     cfg: &ScanConfig,
-    out: &mut Vec<Finding>,
-) {
-    let matched = engine.regex_set.matches(text);
-    // Whole-buffer rules are matched against the normalized text, so they cannot
-    // be rejected by the prefilter on the raw buffer.
-    if !matched.matched_any() && !engine.has_whole_buffer {
-        return;
-    }
-    // (Pass 2 below uses its own small RegexSet, so clean files cost one full pass
-    // plus one cheap pass over the whole-buffer rules only.)
+    path: &str,
+    secret: &str,
+    redacted: &str,
+    content: Option<&str>,
+) -> String {
+    let is_export = spec.id.starts_with("password-export-");
+    let digest = content
+        .filter(|_| !is_export || cfg.fingerprint_key.is_some())
+        .map(content_digest);
+    let with_digest = |s: &str| match &digest {
+        Some(d) => format!("{s}:{d}"),
+        None => s.to_string(),
+    };
+    let key = cfg.fingerprint_key.as_deref();
+    let category = match key {
+        Some(_) if is_export => RuleCategory::Financial, // keyed, never a plain hash
+        _ => spec.category,
+    };
+    compute_finding_fingerprint(
+        &spec.id,
+        &cfg.canonical_path(path),
+        &with_digest(secret),
+        &with_digest(redacted),
+        category,
+        key,
+    )
+}
 
+/// Shrinks `(from, to)` past leading and trailing whitespace.
+fn trim_region(text: &str, (from, to): (usize, usize)) -> (usize, usize) {
+    let r = &text[from..to];
+    let lead = r.len() - r.trim_start().len();
+    let trail = r.len() - r.trim_end().len();
+    if lead == r.len() {
+        (from, from)
+    } else {
+        (from + lead, to - trail)
+    }
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
     let bytes = text.as_bytes();
-    let line_starts: Vec<usize> = std::iter::once(0)
+    std::iter::once(0)
         .chain(
             bytes
                 .iter()
@@ -379,114 +878,161 @@ pub fn scan_text(
                 .map(|(i, _)| i + 1),
         )
         .filter(|&i| i < bytes.len() || i == 0)
-        .collect();
-    let line_of = |offset: usize| match line_starts.binary_search(&offset) {
-        Ok(i) => i,
-        Err(i) => i - 1,
-    };
-
-    let mut candidate_lines: Vec<usize> = Vec::new();
-    for idx in matched.iter() {
-        let spec = &engine.rules[idx].spec;
-        if spec.severity < cfg.min_severity || spec.scan_mode != ScanMode::PerLine {
-            continue;
-        }
-        for m in engine.rules[idx].regex.find_iter(text) {
-            let first = line_of(m.start());
-            let last = line_of(m.end().saturating_sub(1).max(m.start()));
-            candidate_lines.extend(first..=last);
-        }
-    }
-    candidate_lines.sort_unstable();
-    candidate_lines.dedup();
-
-    for li in candidate_lines {
-        let start = line_starts[li];
-        let end = line_starts.get(li + 1).map_or(bytes.len(), |&n| n - 1);
-        let line = &text[start..end];
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        scan_line(line, li + 1, path_str, None, engine, cfg, out);
-    }
-
-    if engine.has_whole_buffer {
-        scan_whole_buffer(text, &line_starts, path_str, engine, cfg, out);
-    }
+        .collect()
 }
 
-/// Bytes of normalized context kept on each side of a whole-buffer match in its preview.
-const PREVIEW_CONTEXT: usize = 60;
-
-/// Runs the `ScanMode::WholeBuffer` rules over the whitespace-normalized buffer.
+/// Scans an in-memory text buffer.
 ///
-/// Findings are reported at the line/column of the match's first byte, mapped back
-/// into the original text. The preview is taken from the normalized text: the match
-/// plus up to `PREVIEW_CONTEXT` bytes either side, or the match span only for
-/// `preview_match_only` rules.
-fn scan_whole_buffer(
+/// Two passes. Pass 1 runs the whole buffer through the per-line `RegexSet`; each
+/// matching PerLine rule locates its candidates and only the lines those
+/// candidates touch are scanned with the full per-line logic. Pass 2 (only when
+/// the engine has `ScanMode::WholeBuffer` rules) normalizes whitespace and runs
+/// those rules one by one. Both feed one list of hits, so previews from either pass
+/// hide what the other one found.
+pub fn scan_text(
     text: &str,
-    line_starts: &[usize],
     path_str: &str,
     engine: &RuleEngine,
     cfg: &ScanConfig,
     out: &mut Vec<Finding>,
 ) {
-    if engine.whole_buffer_indices.is_empty() {
+    scan_buffer(text, None, path_str, None, engine, cfg, out);
+}
+
+/// [`scan_text`] with commit metadata and, for git hunks, `line_numbers` mapping
+/// 0-based line indices in `text` to real file line numbers.
+pub(crate) fn scan_buffer(
+    text: &str,
+    line_numbers: Option<&[usize]>,
+    path_str: &str,
+    commit: Option<&CommitInfo>,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    out: &mut Vec<Finding>,
+) {
+    if text.is_empty() {
         return;
     }
-    let (norm, shifts) = normalize_with_map(text);
-    let wb_matched = engine.whole_buffer_regex_set.matches(&norm);
-    if !wb_matched.matched_any() {
-        return;
+    let norm = normalized_for(text, engine);
+    let (hits, lines) = collect_hits(text, norm.as_ref(), engine, cfg);
+    emit_findings(hits, text, lines.as_ref(), line_numbers, path_str, commit, engine, cfg, out);
+}
+
+/// `text` (a commit subject) with every value the rules recognise in it hidden.
+pub(crate) fn redact_text(text: &str, engine: &RuleEngine, cfg: &ScanConfig) -> String {
+    let norm = normalized_for(text, engine);
+    let (hits, _) = collect_hits(text, norm.as_ref(), engine, cfg);
+    if hits.is_empty() {
+        return text.to_string();
     }
-    let mut cands: Vec<Candidate> = Vec::new();
-    collect_matched(
-        &norm,
-        0,
-        false,
-        engine,
-        cfg,
-        ScanMode::WholeBuffer,
-        wb_matched.iter().map(|i| engine.whole_buffer_indices[i]),
-        &mut cands,
-    );
-    if cands.is_empty() {
-        return;
+    let blocks: Vec<Option<(usize, usize)>> = hits
+        .iter()
+        .map(|h| {
+            let spec = &engine.rules[h.cand.rule_idx].spec;
+            is_signature_rule(spec)
+                .then(|| whole_file_span(&spec.id, text, h.cand.start, h.cand.end))
+                .flatten()
+        })
+        .collect();
+    let redacted: Vec<String> = hits
+        .iter()
+        .map(|h| redacted_form(&engine.rules[h.cand.rule_idx].spec, h.cand.secret))
+        .collect();
+    let spans = build_redaction_spans(text, &hits, &redacted, &blocks, engine);
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for r in spans {
+        out.push_str(&text[pos..r.start]);
+        out.push_str(r.with);
+        pos = r.end;
     }
-    emit_findings(cands, path_str, None, engine, cfg, out, |c| {
-        let orig = c.start
-            + shifts
-                .partition_point(|&(p, _)| p <= c.start)
-                .checked_sub(1)
-                .map_or(0, |i| shifts[i].1);
-        let li = match line_starts.binary_search(&orig) {
-            Ok(i) => i,
-            Err(i) => i - 1,
-        };
-        let start = line_starts[li];
-        let end = line_starts.get(li + 1).map_or(text.len(), |&n| n - 1);
-        let line = &text[start..end.max(start)];
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        // The match's start line alone decides the inline-ignore for whole-buffer
-        // rules, even when the match spans further lines.
-        if has_inline_ignore(line) {
-            return None;
+    out.push_str(&text[pos..]);
+    out
+}
+
+type Normalized = (String, Vec<(usize, usize)>);
+
+/// The whitespace-normalized text and its offset map, when any rule needs it.
+fn normalized_for(text: &str, engine: &RuleEngine) -> Option<Normalized> {
+    (!engine.whole_buffer_indices.is_empty()).then(|| normalize_with_map(text))
+}
+
+/// Every rule match in `text`, per-line and whole-buffer.
+fn collect_hits<'a>(
+    text: &'a str,
+    norm: Option<&'a Normalized>,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+) -> (Vec<Hit<'a>>, Option<LineIndex<'a>>) {
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut lines: Option<LineIndex> = None;
+
+    let matched = engine.regex_set.matches(text);
+    let mut candidate_lines: Vec<usize> = Vec::new();
+    for idx in matched
+        .iter()
+        .map(|i| engine.per_line_indices[i])
+        .chain(engine.solo_indices.iter().copied())
+    {
+        for m in engine.rules[idx].regex.find_iter(text) {
+            let index = lines.get_or_insert_with(|| LineIndex::new(text));
+            let first = index.line_of(m.start());
+            let last = index.line_of(m.end().saturating_sub(1).max(m.start()));
+            candidate_lines.extend(first..=last);
         }
-        // Preview from the normalized text: `c.secret` is the normalized form, so
-        // redaction only works if the preview contains that exact form.
-        let ctx = if engine.rules[c.rule_idx].spec.preview_match_only {
-            0
-        } else {
-            PREVIEW_CONTEXT
-        };
-        let from = floor_char_boundary(&norm, c.start.saturating_sub(ctx));
-        let mut to = (c.end + ctx).min(norm.len());
-        while !norm.is_char_boundary(to) {
-            to += 1;
+    }
+    if let Some(index) = &lines {
+        candidate_lines.sort_unstable();
+        candidate_lines.dedup();
+        for li in candidate_lines {
+            let (s, e) = index.bounds(li);
+            collect_line_hits(&text[s..e], s, engine, cfg, &mut hits);
         }
-        Some((li + 1, text[start..orig].chars().count() + 1, &norm[from..to]))
-    });
+    }
+
+    if let Some((norm_text, shifts)) = norm {
+        let mut cands: Vec<Candidate> = Vec::new();
+        collect_matched(
+            norm_text,
+            engine,
+            cfg,
+            ScanMode::WholeBuffer,
+            engine.whole_buffer_indices.iter().copied(),
+            &mut cands,
+        );
+        if !cands.is_empty() {
+            let index = lines.get_or_insert_with(|| LineIndex::new(text));
+            // Cached: checking lowercases the line, which may be the whole file.
+            let mut ignored: HashMap<usize, bool> = HashMap::new();
+            hits.extend(cands.into_iter().map(|mut c| {
+                c.start = map_norm_to_orig(c.start, shifts);
+                c.end = map_norm_to_orig(c.end, shifts).min(text.len());
+                // The match's start line alone decides the inline-ignore for
+                // whole-buffer rules, even when the match spans further lines.
+                let line = index.line_of(c.start);
+                let suppressed = *ignored.entry(line).or_insert_with(|| {
+                    let (s, e) = index.bounds(line);
+                    has_inline_ignore(&text[s..e])
+                });
+                Hit {
+                    suppressed,
+                    whole_buffer: true,
+                    cand: c,
+                }
+            }));
+        }
+    }
+    (hits, lines)
+}
+
+/// Maps a byte offset in the normalized buffer back to the corresponding byte
+/// offset in the original text.
+pub(crate) fn map_norm_to_orig(norm_pos: usize, shifts: &[(usize, usize)]) -> usize {
+    norm_pos
+        + shifts
+            .partition_point(|&(p, _)| p <= norm_pos)
+            .checked_sub(1)
+            .map_or(0, |i| shifts[i].1)
 }
 
 /// Collapses every run of ASCII whitespace (newlines included) to a single space
@@ -501,7 +1047,7 @@ pub fn normalize_buffer(text: &str) -> String {
 /// `o + removed` of the last entry with `normalized_offset <= o` (0 if none).
 /// A match that starts on a collapsed space maps to the start of its whitespace
 /// run, which is the one approximation here.
-fn normalize_with_map(text: &str) -> (String, Vec<(usize, usize)>) {
+pub(crate) fn normalize_with_map(text: &str) -> (String, Vec<(usize, usize)>) {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut shifts = Vec::new();
@@ -532,39 +1078,137 @@ fn normalize_with_map(text: &str) -> (String, Vec<(usize, usize)>) {
 fn scan_file(
     path: &Path,
     display_path: &str,
+    explicit_file: bool,
     engine: &RuleEngine,
     cfg: &ScanConfig,
     c: &Counters,
 ) -> Option<(u64, Vec<Finding>)> {
-    if cfg.allowlist.is_path_allowed(display_path) {
+    if cfg.is_path_allowed(display_path) {
         return None;
     }
-    if !cfg.skip_default_excludes && is_default_skipped_path(path) {
+    if !explicit_file && !cfg.skip_default_excludes && is_default_skipped_path(path) {
         return None;
     }
 
     // One open + fstat instead of stat + open + fstat (`fs::read` re-stats).
-    let file = fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > cfg.max_file_size {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            c.not_scanned(display_path, unreadable(&e));
+            return None;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            c.not_scanned(display_path, unreadable(&e));
+            return None;
+        }
+    };
+    if !meta.is_file() || meta.len() == 0 {
         return None;
+    }
+    if meta.len() > cfg.max_file_size {
+        return scan_oversized_file(file, meta.len(), display_path, engine, cfg, c);
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     // Bounded in case the file grows between fstat and read.
-    file.take(cfg.max_file_size + 1).read_to_end(&mut bytes).ok()?;
+    let limit = cfg.max_file_size.saturating_add(1);
+    if let Err(e) = (&mut file).take(limit).read_to_end(&mut bytes) {
+        c.not_scanned(display_path, unreadable(&e));
+        return None;
+    }
     if bytes.len() as u64 > cfg.max_file_size {
+        c.not_scanned(display_path, too_large(bytes.len() as u64));
         return None;
     }
     if cfg.scan_mail && looks_like_mail(&bytes) {
         let res = scan_mail_reader(&bytes[..], display_path, engine, cfg, 0);
-        c.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
-        return Some((bytes.len() as u64, res.findings));
+        return Some((bytes.len() as u64, c.absorb_mail(res)));
     }
     let text = decode_text(&bytes)?;
     let mut findings = Vec::new();
     scan_text(&text, display_path, engine, cfg, &mut findings);
-
+    if !explicit_file && !findings.is_empty() {
+        match own_report(&text) {
+            // Everything in it was found elsewhere already, but it must not go unnoticed.
+            Some(true) => {
+                c.not_scanned(display_path, "keyhound report containing plaintext values");
+                return None;
+            }
+            // Only the signatures of whole-file findings are left in it.
+            Some(false) => findings.retain(|f| !f.signature_only),
+            None => {}
+        }
+    }
     Some((bytes.len() as u64, findings))
+}
+
+/// Whether `text` is a report keyhound wrote (JSON or NDJSON), and if so whether it
+/// contains plaintext values. Only consulted for files with findings.
+fn own_report(text: &str) -> Option<bool> {
+    if !text.trim_start().starts_with('{') || !text.contains("\"redacted_secret\"") {
+        return None;
+    }
+    let reveals = |f: &Finding| f.secret != f.redacted_secret || f.content.is_some();
+    if let Ok(report) = serde_json::from_str::<ScanReport>(text) {
+        return Some(report.findings.iter().any(reveals));
+    }
+    let mut any = false;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        any |= reveals(&serde_json::from_str::<Finding>(line).ok()?);
+    }
+    Some(any)
+}
+
+/// A file over `--max-file-size`: extension-less mailboxes (Thunderbird `Inbox`,
+/// Apple Mail `mbox`) are streamed like any other mailbox, binaries are skipped as
+/// usual, and any other text file is reported as not scanned rather than silently
+/// counted as clean.
+fn scan_oversized_file(
+    mut file: fs::File,
+    len: u64,
+    display_path: &str,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    c: &Counters,
+) -> Option<(u64, Vec<Finding>)> {
+    let mut head = Vec::with_capacity(SNIFF_LEN as usize);
+    if let Err(e) = (&mut file).take(SNIFF_LEN).read_to_end(&mut head) {
+        c.not_scanned(display_path, unreadable(&e));
+        return None;
+    }
+    if cfg.scan_mail && looks_like_mail(&head) {
+        if let Err(e) = file.seek(SeekFrom::Start(0)) {
+            c.not_scanned(display_path, unreadable(&e));
+            return None;
+        }
+        let res = scan_mail_reader(file, display_path, engine, cfg, 0);
+        let bytes = res.bytes_scanned;
+        return Some((bytes, c.absorb_mail(res)));
+    }
+    if is_text(&head) {
+        c.not_scanned(display_path, too_large(len));
+    }
+    None
+}
+
+/// How much of an oversized file is read to decide what it is.
+pub(crate) const SNIFF_LEN: u64 = 8 * 1024;
+
+pub(crate) fn is_text(head: &[u8]) -> bool {
+    !head.is_empty() && decode_text(head).is_some()
+}
+
+pub(crate) fn too_large(len: u64) -> String {
+    format!("{}, over --max-file-size", human_size(len))
+}
+
+fn unreadable(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied".into(),
+        _ => format!("unreadable: {e}"),
+    }
 }
 
 #[derive(Default)]
@@ -574,61 +1218,113 @@ struct Counters {
     archives_scanned: AtomicUsize,
     emails_scanned: AtomicUsize,
     bytes_scanned: AtomicU64,
+    unscanned: Mutex<Vec<Unscanned>>,
+}
+
+impl Counters {
+    /// Records content that could hold secrets but was not looked at.
+    fn not_scanned(&self, path: &str, reason: impl Into<String>) {
+        self.unscanned.lock().unwrap().push(Unscanned {
+            path: path.to_string(),
+            reason: reason.into(),
+        });
+    }
+
+    fn absorb_mail(&self, res: MailScanResult) -> Vec<Finding> {
+        self.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
+        self.files_skipped.fetch_add(res.parts_skipped, Ordering::Relaxed);
+        self.unscanned.lock().unwrap().extend(res.unscanned);
+        res.findings
+    }
 }
 
 /// Scans one candidate path (regular file or archive), updating counters.
+#[allow(clippy::too_many_arguments)]
 fn scan_candidate(
     path: &Path,
     display: &str,
     allow_archive: bool,
+    explicit_file: bool,
     engine: &RuleEngine,
     cfg: &ScanConfig,
     c: &Counters,
 ) -> Vec<Finding> {
+    let skip = || {
+        c.files_skipped.fetch_add(1, Ordering::Relaxed);
+        if let Some(p) = &cfg.progress {
+            p.files_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        Vec::new()
+    };
+    if let Some(p) = &cfg.progress {
+        let seen = c.files_scanned.load(Ordering::Relaxed) + c.files_skipped.load(Ordering::Relaxed);
+        if seen.is_multiple_of(8) {
+            p.set_current(display);
+        }
+    }
     if allow_archive {
         if let Some(kind) = detect_archive_kind(path) {
+            if cfg.is_path_allowed(display) {
+                return skip();
+            }
             return match scan_archive(path, display, kind, engine, cfg) {
-                Some(res) => {
+                Ok(res) => {
                     c.archives_scanned.fetch_add(1, Ordering::Relaxed);
                     c.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
                     c.files_scanned.fetch_add(res.entries_scanned, Ordering::Relaxed);
                     c.files_skipped.fetch_add(res.entries_skipped, Ordering::Relaxed);
                     c.bytes_scanned.fetch_add(res.bytes_scanned, Ordering::Relaxed);
+                    c.unscanned.lock().unwrap().extend(res.unscanned);
+                    if let Some(p) = &cfg.progress {
+                        p.files_scanned.fetch_add(res.entries_scanned, Ordering::Relaxed);
+                        p.files_skipped.fetch_add(res.entries_skipped, Ordering::Relaxed);
+                        p.bytes_scanned.fetch_add(res.bytes_scanned, Ordering::Relaxed);
+                        p.record_findings(&res.findings);
+                    }
                     res.findings
                 }
-                None => {
-                    c.files_skipped.fetch_add(1, Ordering::Relaxed);
-                    Vec::new()
+                Err(reason) => {
+                    c.not_scanned(display, reason);
+                    skip()
                 }
             };
         }
     }
     if cfg.scan_mail && is_mail_path(path) {
-        if cfg.allowlist.is_path_allowed(display) {
-            c.files_skipped.fetch_add(1, Ordering::Relaxed);
-            return Vec::new();
+        if cfg.is_path_allowed(display) {
+            return skip();
         }
-        let Ok(file) = fs::File::open(path) else {
-            c.files_skipped.fetch_add(1, Ordering::Relaxed);
-            return Vec::new();
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                c.not_scanned(display, unreadable(&e));
+                return skip();
+            }
         };
         let res = scan_mail_reader(file, display, engine, cfg, 0);
+        let mail_bytes = res.bytes_scanned;
         c.files_scanned.fetch_add(1, Ordering::Relaxed);
-        c.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
-        c.files_skipped.fetch_add(res.parts_skipped, Ordering::Relaxed);
-        c.bytes_scanned.fetch_add(res.bytes_scanned, Ordering::Relaxed);
-        return res.findings;
+        c.bytes_scanned.fetch_add(mail_bytes, Ordering::Relaxed);
+        let findings = c.absorb_mail(res);
+        if let Some(p) = &cfg.progress {
+            p.files_scanned.fetch_add(1, Ordering::Relaxed);
+            p.bytes_scanned.fetch_add(mail_bytes, Ordering::Relaxed);
+            p.record_findings(&findings);
+        }
+        return findings;
     }
-    match scan_file(path, display, engine, cfg, c) {
+    match scan_file(path, display, explicit_file, engine, cfg, c) {
         Some((bytes, findings)) => {
             c.files_scanned.fetch_add(1, Ordering::Relaxed);
             c.bytes_scanned.fetch_add(bytes, Ordering::Relaxed);
+            if let Some(p) = &cfg.progress {
+                p.files_scanned.fetch_add(1, Ordering::Relaxed);
+                p.bytes_scanned.fetch_add(bytes, Ordering::Relaxed);
+                p.record_findings(&findings);
+            }
             findings
         }
-        None => {
-            c.files_skipped.fetch_add(1, Ordering::Relaxed);
-            Vec::new()
-        }
+        None => skip(),
     }
 }
 
@@ -637,11 +1333,13 @@ fn scan_candidate(
 /// scanning starts immediately instead of waiting for the full walk.
 pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result<ScanReport> {
     let start = Instant::now();
+    cfg.tally.reset();
     let counters = Counters::default();
 
     let mut findings: Vec<Finding> = if target.is_file() {
-        let display = target.to_string_lossy().to_string();
-        scan_candidate(target, &display, true, engine, cfg, &counters)
+        let raw_display = target.to_string_lossy();
+        let display = raw_display.strip_prefix("./").unwrap_or(&raw_display);
+        scan_candidate(target, display, true, true, engine, cfg, &counters)
     } else if target.is_dir() {
         let threads = cfg
             .threads
@@ -679,6 +1377,7 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
                                 p,
                                 &display,
                                 cfg.scan_archives,
+                                false,
                                 engine,
                                 cfg,
                                 counters,
@@ -688,19 +1387,50 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         counters.files_skipped.fetch_add(1, Ordering::Relaxed);
+                        record_walk_error(&e, target, counters);
                     }
                 }
                 WalkState::Continue
             })
         });
-        results.into_inner().unwrap()
+        let mut found = results.into_inner().unwrap();
+        if !cfg.include_ignored {
+            // .gitignore does not apply to files git tracks: they are part of the
+            // repository whatever it says.
+            for rel in tracked_but_ignored(target) {
+                let hidden = rel
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+                let path = target.join(&rel);
+                let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+                if is_file && (cfg.include_hidden || !hidden) {
+                    let display = rel.to_string_lossy();
+                    found.extend(scan_candidate(
+                        &path,
+                        &display,
+                        cfg.scan_archives,
+                        false,
+                        engine,
+                        cfg,
+                        &counters,
+                    ));
+                }
+            }
+        }
+        found
+    } else if target.exists() {
+        anyhow::bail!("not a regular file or directory: {}", target.display());
     } else {
         anyhow::bail!("target path does not exist: {}", target.display());
     };
 
     sort_and_dedup_findings(&mut findings);
+    let baselined_count = cfg.apply_baseline(&mut findings);
+
+    let mut unscanned = counters.unscanned.into_inner().unwrap();
+    unscanned.sort_by(|a, b| a.path.cmp(&b.path));
 
     let stats = ScanStats {
         files_scanned: counters.files_scanned.load(Ordering::Relaxed),
@@ -710,10 +1440,210 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
         bytes_scanned: counters.bytes_scanned.load(Ordering::Relaxed),
         commits_scanned: 0,
         findings_count: findings.len(),
+        baselined_count,
+        suppressed_count: cfg.tally.suppressed(),
+        allowlisted_count: cfg.tally.allowlisted(),
+        unscanned,
         duration_ms: start.elapsed().as_millis(),
     };
 
     Ok(ScanReport { stats, findings })
+}
+
+/// Scans multiple files and/or directories in parallel using a single shared worker
+/// pool across all roots (via `ignore::WalkBuilder::add`), merging findings and stats.
+///
+/// When given a single path, delegates directly to [`scan_path`] so displayed paths
+/// remain relative to that target. For multiple targets, displayed paths retain their
+/// root prefix so every finding resolves unambiguously on disk.
+pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) -> Result<ScanReport> {
+    if targets.is_empty() {
+        anyhow::bail!("no scan target specified");
+    }
+    if targets.len() == 1 {
+        return scan_path(&targets[0], engine, cfg);
+    }
+
+    let start = Instant::now();
+    cfg.tally.reset();
+    let counters = Counters::default();
+
+    let mut dirs: Vec<&Path> = Vec::new();
+    let mut files: Vec<&Path> = Vec::new();
+    for target in targets {
+        if target.is_dir() {
+            dirs.push(target.as_path());
+        } else if target.is_file() {
+            files.push(target.as_path());
+        } else if target.exists() {
+            anyhow::bail!("not a regular file or directory: {}", target.display());
+        } else {
+            anyhow::bail!("target path does not exist: {}", target.display());
+        }
+    }
+
+    if let Some(p) = &cfg.progress {
+        p.targets_total.store(targets.len(), Ordering::Relaxed);
+    }
+
+    let results: Mutex<Vec<Finding>> = Mutex::new(Vec::new());
+    let threads = cfg
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .max(1);
+
+    std::thread::scope(|scope| {
+        // Explicit regular file targets run concurrently alongside the parallel directory walker.
+        if !files.is_empty() {
+            let counters = &counters;
+            let results = &results;
+            scope.spawn(move || {
+                for f in files {
+                    let raw_display = f.to_string_lossy();
+                    let display = raw_display.strip_prefix("./").unwrap_or(&raw_display);
+                    let found = scan_candidate(f, display, true, true, engine, cfg, counters);
+                    if !found.is_empty() {
+                        results.lock().unwrap().extend(found);
+                    }
+                    if let Some(p) = &cfg.progress {
+                        p.targets_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+
+        if !dirs.is_empty() {
+            let mut builder = WalkBuilder::new(dirs[0]);
+            for &extra in &dirs[1..] {
+                builder.add(extra);
+            }
+            builder
+                .threads(threads)
+                .hidden(!cfg.include_hidden)
+                .git_ignore(!cfg.include_ignored)
+                .git_global(!cfg.include_ignored)
+                .git_exclude(!cfg.include_ignored)
+                .ignore(!cfg.include_ignored)
+                .filter_entry(|e| {
+                    !(e.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                        && e.file_name() == ".git")
+                });
+
+            builder.build_parallel().run(|| {
+                let counters = &counters;
+                let results = &results;
+                Box::new(move |entry| {
+                    match entry {
+                        Ok(dent) => {
+                            if dent.file_type().is_some_and(|ft| ft.is_file()) {
+                                let p = dent.path();
+                                let raw = p.to_string_lossy();
+                                let display = raw.strip_prefix("./").unwrap_or(&raw);
+                                let found = scan_candidate(
+                                    p,
+                                    display,
+                                    cfg.scan_archives,
+                                    false,
+                                    engine,
+                                    cfg,
+                                    counters,
+                                );
+                                if !found.is_empty() {
+                                    results.lock().unwrap().extend(found);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            counters.files_skipped.fetch_add(1, Ordering::Relaxed);
+                            if let Some(p) = &cfg.progress {
+                                p.files_skipped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            record_walk_error(&e, Path::new(""), counters);
+                        }
+                    }
+                    WalkState::Continue
+                })
+            });
+
+            if !cfg.include_ignored {
+                for &dir in &dirs {
+                    for rel in tracked_but_ignored(dir) {
+                        let hidden = rel
+                            .components()
+                            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+                        let path = dir.join(&rel);
+                        let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+                        if is_file && (cfg.include_hidden || !hidden) {
+                            let raw = path.to_string_lossy();
+                            let display = raw.strip_prefix("./").unwrap_or(&raw);
+                            let found = scan_candidate(
+                                &path,
+                                display,
+                                cfg.scan_archives,
+                                false,
+                                engine,
+                                cfg,
+                                &counters,
+                            );
+                            if !found.is_empty() {
+                                results.lock().unwrap().extend(found);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(p) = &cfg.progress {
+                p.targets_done.fetch_add(dirs.len(), Ordering::Relaxed);
+            }
+        }
+    });
+
+    let mut findings = results.into_inner().unwrap();
+    sort_and_dedup_findings(&mut findings);
+    let baselined_count = cfg.apply_baseline(&mut findings);
+
+    let mut unscanned = counters.unscanned.into_inner().unwrap();
+    unscanned.sort_by(|a, b| a.path.cmp(&b.path));
+    unscanned.dedup();
+
+    let stats = ScanStats {
+        files_scanned: counters.files_scanned.load(Ordering::Relaxed),
+        files_skipped: counters.files_skipped.load(Ordering::Relaxed),
+        archives_scanned: counters.archives_scanned.load(Ordering::Relaxed),
+        emails_scanned: counters.emails_scanned.load(Ordering::Relaxed),
+        bytes_scanned: counters.bytes_scanned.load(Ordering::Relaxed),
+        commits_scanned: 0,
+        findings_count: findings.len(),
+        baselined_count,
+        suppressed_count: cfg.tally.suppressed(),
+        allowlisted_count: cfg.tally.allowlisted(),
+        unscanned,
+        duration_ms: start.elapsed().as_millis(),
+    };
+
+    Ok(ScanReport { stats, findings })
+}
+
+/// A directory that could not be listed hides everything below it.
+fn record_walk_error(e: &ignore::Error, target: &Path, c: &Counters) {
+    let Some(io) = e.io_error() else {
+        return; // malformed ignore-file pattern, symlink loop, ...
+    };
+    if io.kind() == std::io::ErrorKind::NotFound {
+        return; // vanished while walking
+    }
+    let mut inner = e;
+    let path = loop {
+        match inner {
+            ignore::Error::WithPath { path, .. } => break path.clone(),
+            ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+                inner = err
+            }
+            _ => break target.to_path_buf(),
+        }
+    };
+    let shown = path.strip_prefix(target).unwrap_or(&path);
+    c.not_scanned(&shown.to_string_lossy(), unreadable(io));
 }
 
 pub fn sort_and_dedup_findings(findings: &mut Vec<Finding>) {
@@ -724,6 +1654,13 @@ pub fn sort_and_dedup_findings(findings: &mut Vec<Finding>) {
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.column.cmp(&b.column))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+            .then_with(|| {
+                a.commit
+                    .as_ref()
+                    .map(|c| c.sha.as_str())
+                    .cmp(&b.commit.as_ref().map(|c| c.sha.as_str()))
+            })
     });
     findings.dedup_by(|a, b| {
         a.rule_id == b.rule_id

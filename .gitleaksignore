@@ -1,0 +1,12 @@
+# keyhound's own synthetic test fixtures (fake/placeholder values, verified 2026-12-03)
+src/filter.rs:slack-webhook-url:276
+src/filter.rs:slack-webhook-url:280
+src/validators.rs:aws-access-token:32
+src/rules.rs:slack-webhook-url:1230
+src/rules.rs:generic-api-key:1307
+src/rules.rs:generic-api-key:1308
+tests/regressions.rs:aws-access-token:649
+tests/regressions.rs:generic-api-key:298
+tests/regressions.rs:generic-api-key:299
+tests/regressions.rs:generic-api-key:300
+tests/regressions.rs:generic-api-key:832

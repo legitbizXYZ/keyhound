@@ -1,9 +1,9 @@
 use crate::filter::{decode_text, is_default_skipped_path};
-use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader};
-use crate::model::Finding;
+use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader_nested};
+use crate::model::{Finding, Unscanned};
 use crate::rules::RuleEngine;
-use crate::scanner::{scan_text, ScanConfig};
-use flate2::read::GzDecoder;
+use crate::scanner::{is_text, scan_text, too_large, ScanConfig, SNIFF_LEN};
+use flate2::read::MultiGzDecoder;
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek};
@@ -47,8 +47,22 @@ pub struct ArchiveScanResult {
     pub bytes_scanned: u64,
     /// Email messages found inside the archive (`.eml` / `.mbox` entries).
     pub messages: usize,
+    pub unscanned: Vec<Unscanned>,
     pub findings: Vec<Finding>,
 }
+
+impl ArchiveScanResult {
+    fn not_scanned(&mut self, path: &str, reason: impl Into<String>) {
+        self.entries_skipped += 1;
+        self.unscanned.push(Unscanned {
+            path: path.to_string(),
+            reason: reason.into(),
+        });
+    }
+}
+
+const OVER_ARCHIVE_LIMIT: &str = "over --max-archive-size, remaining entries not read";
+const UNREADABLE: &str = "not a readable archive";
 
 /// Maximum depth of archives-within-archives to descend into (e.g. a `.jar` in a `.war`).
 const MAX_NESTING_DEPTH: usize = 2;
@@ -69,7 +83,15 @@ struct CappedReader<R> {
 
 impl<R: Read> Read for CappedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if self.remaining == 0 {
+            // Probe one byte: hitting EOF at the exact cap is valid, exceeding it is not.
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
             self.exceeded.set(true);
             return Err(io::Error::other("archive decompression limit exceeded"));
         }
@@ -82,17 +104,18 @@ impl<R: Read> Read for CappedReader<R> {
 
 /// Scans an archive in memory without extracting anything to disk.
 /// Protects against zip/gzip bombs using per-entry and per-archive uncompressed byte limits.
+/// Returns the reason when the archive could not be opened.
 pub fn scan_archive(
     path: &Path,
     display_path: &str,
     kind: ArchiveKind,
     engine: &RuleEngine,
     cfg: &ScanConfig,
-) -> Option<ArchiveScanResult> {
-    if cfg.allowlist.is_path_allowed(display_path) {
-        return None;
-    }
-    let file = File::open(path).ok()?;
+) -> Result<ArchiveScanResult, String> {
+    let file = File::open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        _ => format!("unreadable: {e}"),
+    })?;
     let mut result = ArchiveScanResult::default();
     let mut budget = cfg.max_archive_bytes;
     scan_archive_reader(
@@ -104,8 +127,9 @@ pub fn scan_archive(
         0,
         &mut budget,
         &mut result,
-    )?;
-    Some(result)
+    )
+    .ok_or(UNREADABLE)?;
+    Ok(result)
 }
 
 /// Scans an archive that is already in memory (e.g. an email attachment).
@@ -121,13 +145,13 @@ pub fn scan_archive_bytes(
     result: &mut ArchiveScanResult,
 ) {
     if depth > MAX_NESTING_DEPTH {
-        result.entries_skipped += 1;
+        result.not_scanned(display_path, "nested too deep");
         return;
     }
     if scan_archive_reader(Cursor::new(data), kind, display_path, engine, cfg, depth, budget, result)
         .is_none()
     {
-        result.entries_skipped += 1;
+        result.not_scanned(display_path, UNREADABLE);
     }
 }
 
@@ -144,19 +168,17 @@ fn scan_archive_reader<R: Read + Seek>(
 ) -> Option<()> {
     match kind {
         ArchiveKind::Tar => {
-            scan_tar_stream(reader, display_path, engine, cfg, depth, budget, result);
+            scan_tar_stream(reader, display_path, engine, cfg, depth, budget, result, &|| false)?;
         }
         ArchiveKind::TarGz => {
             let exceeded = Rc::new(Cell::new(false));
             let capped = CappedReader {
-                inner: GzDecoder::new(reader),
-                remaining: cfg.max_archive_bytes.saturating_mul(GZIP_EXPANSION_FACTOR),
+                inner: MultiGzDecoder::new(reader),
+                remaining: (*budget).saturating_mul(GZIP_EXPANSION_FACTOR),
                 exceeded: exceeded.clone(),
             };
-            scan_tar_stream(capped, display_path, engine, cfg, depth, budget, result);
-            if exceeded.get() {
-                result.entries_skipped += 1;
-            }
+            let over_limit = || exceeded.get();
+            scan_tar_stream(capped, display_path, engine, cfg, depth, budget, result, &over_limit)?;
         }
         ArchiveKind::Zip => {
             let mut archive = ZipArchive::new(reader).ok()?;
@@ -166,22 +188,25 @@ fn scan_archive_reader<R: Read + Seek>(
     Some(())
 }
 
-/// Reads at most `max_file_size + 1` bytes of an entry, charging the archive budget.
-/// Returns `None` if the entry should be skipped.
+/// Reads at most `min(max_file_size, budget) + 1` bytes of an entry, charging the
+/// archive budget. Fails with the reason if the entry is corrupt or exceeds either
+/// limit (a truncated partial entry is never scanned).
 fn read_entry<R: Read>(
     entry: R,
     cfg: &ScanConfig,
     budget: &mut u64,
     buf: &mut Vec<u8>,
-) -> Option<()> {
-    let read_limit = cfg.max_file_size.min(*budget).saturating_add(1);
+) -> Result<(), String> {
+    let limit = cfg.max_file_size.min(*budget);
     buf.clear();
-    entry.take(read_limit).read_to_end(buf).ok()?;
+    let read = entry.take(limit.saturating_add(1)).read_to_end(buf);
     *budget = budget.saturating_sub(buf.len() as u64);
-    if buf.len() as u64 > cfg.max_file_size {
-        return None;
+    match read {
+        Err(e) => Err(format!("corrupt or truncated: {e}")),
+        Ok(_) if buf.len() as u64 <= limit => Ok(()),
+        Ok(_) if limit < cfg.max_file_size => Err("over --max-archive-size".into()),
+        Ok(_) => Err("over --max-file-size".into()),
     }
-    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,8 +220,9 @@ fn handle_entry(
     budget: &mut u64,
     result: &mut ArchiveScanResult,
 ) {
+    let normalized_inner = inner_path.replace('\\', "/");
     let full_path = format!("{display_path}::{inner_path}");
-    if let Some(kind) = detect_archive_kind(Path::new(inner_path)) {
+    if let Some(kind) = detect_archive_kind(Path::new(&normalized_inner)) {
         if depth < MAX_NESTING_DEPTH {
             let before = result.entries_scanned;
             if scan_archive_reader(
@@ -210,20 +236,23 @@ fn handle_entry(
                 result,
             )
             .is_none()
-                || result.entries_scanned == before
             {
+                result.not_scanned(&full_path, UNREADABLE);
+            } else if result.entries_scanned == before {
                 result.entries_skipped += 1;
             }
         } else {
-            result.entries_skipped += 1;
+            result.not_scanned(&full_path, "nested too deep");
         }
         return;
     }
-    if cfg.scan_mail && (is_mail_path(Path::new(inner_path)) || looks_like_mail(buf)) {
-        let sub = scan_mail_reader(buf, &full_path, engine, cfg, depth + 1);
+    if cfg.scan_mail && (is_mail_path(Path::new(&normalized_inner)) || looks_like_mail(buf)) {
+        let sub = scan_mail_reader_nested(buf, &full_path, engine, cfg, 0, depth + 1, Some(budget));
         result.entries_scanned += 1;
+        result.entries_skipped += sub.parts_skipped;
         result.bytes_scanned += buf.len() as u64;
         result.messages += sub.messages;
+        result.unscanned.extend(sub.unscanned);
         result.findings.extend(sub.findings);
         return;
     }
@@ -237,6 +266,9 @@ fn handle_entry(
     }
 }
 
+/// Returns `None` when the stream is not a tar archive at all. `over_limit` tells
+/// whether reading stopped because of the decompression limit.
+#[allow(clippy::too_many_arguments)]
 fn scan_tar_stream<R: Read>(
     reader: R,
     display_path: &str,
@@ -245,24 +277,26 @@ fn scan_tar_stream<R: Read>(
     depth: usize,
     budget: &mut u64,
     result: &mut ArchiveScanResult,
-) {
+    over_limit: &dyn Fn() -> bool,
+) -> Option<()> {
     let mut archive = TarArchive::new(reader);
-    let entries = match archive.entries() {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
 
-    for entry_res in entries {
+    for (index, entry_res) in archive.entries().ok()?.enumerate() {
         if *budget == 0 {
+            result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
             break;
         }
         let entry = match entry_res {
             Ok(e) => e,
+            // A corrupt or capped stream cannot be resynchronised.
+            Err(_) if over_limit() => {
+                result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+                break;
+            }
+            Err(_) if index == 0 => return None,
             Err(_) => {
-                // A corrupt or capped stream cannot be resynchronised.
-                result.entries_skipped += 1;
+                result.not_scanned(display_path, "corrupt or truncated, remaining entries not read");
                 break;
             }
         };
@@ -280,20 +314,30 @@ fn scan_tar_stream<R: Read>(
         };
 
         let declared_size = entry.size();
-        if declared_size == 0 || declared_size > cfg.max_file_size {
+        if declared_size == 0 || should_skip_inner_entry(&inner_path, display_path, cfg) {
             result.entries_skipped += 1;
             continue;
         }
-        if should_skip_inner_entry(&inner_path, display_path, cfg) {
-            result.entries_skipped += 1;
+        if declared_size > cfg.max_file_size {
+            let mut head = Vec::new();
+            let _ = entry.take(SNIFF_LEN).read_to_end(&mut head);
+            let nested = detect_archive_kind(Path::new(&inner_path)).is_some();
+            if nested || is_text(&head) {
+                let full = format!("{display_path}::{inner_path}");
+                result.not_scanned(&full, too_large(declared_size));
+            } else {
+                result.entries_skipped += 1;
+            }
             continue;
         }
-        if read_entry(entry, cfg, budget, &mut buf).is_none() {
-            result.entries_skipped += 1;
+        if let Err(reason) = read_entry(entry, cfg, budget, &mut buf) {
+            let full = format!("{display_path}::{inner_path}");
+            result.not_scanned(&full, reason);
             continue;
         }
         handle_entry(&buf, &inner_path, display_path, engine, cfg, depth, budget, result);
     }
+    Some(())
 }
 
 fn scan_zip_archive<R: Read + Seek>(
@@ -309,12 +353,19 @@ fn scan_zip_archive<R: Read + Seek>(
 
     for i in 0..archive.len() {
         if *budget == 0 {
+            result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
             break;
         }
+        let name = archive.name_for_index(i).unwrap_or("?").to_string();
         let entry = match archive.by_index(i) {
             Ok(e) => e,
-            Err(_) => {
-                result.entries_skipped += 1;
+            Err(e) => {
+                // Password-protected, unsupported compression, corrupt.
+                if should_skip_inner_entry(&name, display_path, cfg) {
+                    result.entries_skipped += 1;
+                } else {
+                    result.not_scanned(&format!("{display_path}::{name}"), e.to_string());
+                }
                 continue;
             }
         };
@@ -325,16 +376,29 @@ fn scan_zip_archive<R: Read + Seek>(
 
         let inner_path = entry.name().to_string();
         let declared_size = entry.size();
-        if declared_size == 0 || declared_size > cfg.max_file_size {
+        let truly_empty = declared_size == 0 && entry.compressed_size() == 0;
+        if truly_empty || should_skip_inner_entry(&inner_path, display_path, cfg) {
             result.entries_skipped += 1;
             continue;
         }
-        if should_skip_inner_entry(&inner_path, display_path, cfg) {
-            result.entries_skipped += 1;
+        if declared_size > cfg.max_file_size {
+            let sniff_cap = SNIFF_LEN.min(*budget);
+            let mut head = Vec::new();
+            let _ = entry.take(sniff_cap).read_to_end(&mut head);
+            *budget = budget.saturating_sub(head.len() as u64);
+            let normalized = inner_path.replace('\\', "/");
+            let nested = detect_archive_kind(Path::new(&normalized)).is_some();
+            if nested || is_text(&head) {
+                let full = format!("{display_path}::{inner_path}");
+                result.not_scanned(&full, too_large(declared_size));
+            } else {
+                result.entries_skipped += 1;
+            }
             continue;
         }
-        if read_entry(entry, cfg, budget, &mut buf).is_none() {
-            result.entries_skipped += 1;
+        if let Err(reason) = read_entry(entry, cfg, budget, &mut buf) {
+            let full = format!("{display_path}::{inner_path}");
+            result.not_scanned(&full, reason);
             continue;
         }
         handle_entry(&buf, &inner_path, display_path, engine, cfg, depth, budget, result);
@@ -342,16 +406,22 @@ fn scan_zip_archive<R: Read + Seek>(
 }
 
 fn should_skip_inner_entry(inner_path: &str, display_path: &str, cfg: &ScanConfig) -> bool {
+    let normalized = inner_path.replace('\\', "/");
     let full_path = format!("{display_path}::{inner_path}");
-    if cfg.allowlist.is_path_allowed(inner_path) || cfg.allowlist.is_path_allowed(&full_path) {
+    if cfg.is_path_allowed(&full_path) {
+        return true;
+    }
+    // `inner_path` is relative to the archive, so it has no project-relative form.
+    if cfg.allowlist.is_path_allowed(inner_path) || cfg.allowlist.is_path_allowed(&normalized) {
+        cfg.tally_allowed_path(&full_path);
         return true;
     }
     // Nested archives are excluded by extension in the default skip list, but we
     // want to descend into them.
-    if detect_archive_kind(Path::new(inner_path)).is_some() {
+    if detect_archive_kind(Path::new(&normalized)).is_some() {
         return false;
     }
-    if !cfg.skip_default_excludes && is_default_skipped_path(Path::new(inner_path)) {
+    if !cfg.skip_default_excludes && is_default_skipped_path(Path::new(&normalized)) {
         return true;
     }
     false

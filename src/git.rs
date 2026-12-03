@@ -1,16 +1,19 @@
-use crate::filter::is_default_skipped_path;
-use crate::model::{CommitInfo, Finding, ScanReport, ScanStats};
+use crate::filter::{decode_text, is_default_skipped_path};
+use crate::model::{CommitInfo, Finding, ScanReport, ScanStats, Unscanned};
 use crate::rules::RuleEngine;
-use crate::scanner::{scan_line, sort_and_dedup_findings, ScanConfig};
+use crate::scanner::{redact_text, scan_buffer, sort_and_dedup_findings, ScanConfig};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const COMMIT_MARKER: &str = "KEYHOUND_COMMIT\x1f";
+
+/// Path under which findings in commit messages are reported.
+const COMMIT_MESSAGE: &str = "(commit message)";
 
 #[derive(Debug, Default)]
 pub struct GitScanOptions {
@@ -89,8 +92,35 @@ fn parse_new_file_header(rest: &str) -> Option<String> {
     Some(path.strip_prefix("b/").unwrap_or(&path).to_string())
 }
 
-const DIFF_ARGS: [&str; 7] = [
+/// The path in the rest of a `diff --git ` line. Without renames both sides name the
+/// same file, so the line splits in the middle even when the name contains spaces.
+fn diff_git_path(rest: &str) -> Option<String> {
+    let mid = rest.len() / 2;
+    if rest.as_bytes().get(mid) != Some(&b' ') {
+        return None;
+    }
+    let old = match &rest[..mid] {
+        quoted if quoted.starts_with('"') => unquote_c_path(quoted),
+        plain => plain.to_string(),
+    };
+    let new = parse_new_file_header(&rest[mid + 1..])?;
+    (old.strip_prefix("a/") == Some(&new)).then_some(new)
+}
+
+/// Commit trailers such as `Signed-off-by: A <a@b.c>` or `Co-Authored-By: ...`
+/// name people, not secrets.
+fn is_trailer(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(key, _)| {
+        key.len() > 3
+            && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+            && key[key.len() - 3..].eq_ignore_ascii_case("-by")
+    })
+}
+
+const DIFF_ARGS: [&str; 8] = [
     "--no-color",
+    // Full object ids, so binary files can be fetched by id.
+    "--full-index",
     "-U0",
     "--no-ext-diff",
     "--no-textconv",
@@ -98,27 +128,95 @@ const DIFF_ARGS: [&str; 7] = [
     "--src-prefix=a/",
     "--dst-prefix=b/",
 ];
-const LOG_FORMAT: &str = "--format=KEYHOUND_COMMIT%x1f%H%x1f%an%x1f%aI%x1f%s";
+/// Header line, then the message with every line indented by one space, so nothing in
+/// it can be mistaken for a header or a diff.
+const LOG_FORMAT: &str =
+    "--format=KEYHOUND_COMMIT%x1f%H%x1f%an%x1f%aI%x1f%s%n%w(0,1,1)%B";
 
 /// Below this many commits a single `git log` process is used; above it commits
 /// are distributed across parallel `git diff-tree` workers.
 const PARALLEL_COMMIT_THRESHOLD: usize = 64;
 
-/// Base git command. User/repo diff config (noprefix, mnemonicPrefix, quotePath,
-/// textconv, external diff, pager) is neutralised so the output format is exactly
-/// what the parser expects.
-fn base_git_command(repo_path: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo_path)
-        .args(["-c", "core.quotePath=false"])
-        .args(["-c", "diff.noprefix=false"])
-        .args(["-c", "diff.mnemonicPrefix=false"])
-        .args(["-c", "core.pager=cat"])
-        .env("GIT_PAGER", "cat")
-        .env("GIT_EXTERNAL_DIFF", "")
-        .env_remove("GIT_DIFF_OPTS");
-    cmd
+/// The repository being scanned.
+struct Repo<'a> {
+    path: &'a Path,
+    /// Object id of the empty tree, used as the attribute source (see `command`).
+    empty_tree: Option<&'static str>,
+}
+
+impl<'a> Repo<'a> {
+    fn open(path: &'a Path) -> Result<Self> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "--show-object-format"])
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to spawn `git`; ensure git is installed and on PATH")?;
+        if !out.status.success() {
+            bail!(
+                "git command failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let empty_tree = match String::from_utf8_lossy(&out.stdout).trim() {
+            "sha1" => Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+            "sha256" => Some("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"),
+            _ => None,
+        };
+        Ok(Self { path, empty_tree })
+    }
+
+    /// Base git command. User and repo configuration that changes what a diff shows
+    /// or how it is formatted is neutralised, so the output is exactly what the
+    /// parser expects and nothing can hide content from a scan.
+    fn command(&self) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(self.path);
+        for setting in [
+            "core.quotePath=false",
+            "core.pager=cat",
+            "diff.noprefix=false",
+            "diff.mnemonicPrefix=false",
+            // Would restrict the diff to the current subdirectory.
+            "diff.relative=false",
+            // Would add context lines between hunks and shift line numbers.
+            "diff.interHunkContext=0",
+            "diff.submodule=short",
+            // `false` omits the root commit's diff entirely.
+            "log.showRoot=true",
+            "log.showSignature=false",
+            "i18n.logOutputEncoding=UTF-8",
+        ] {
+            cmd.args(["-c", setting]);
+        }
+        cmd.env("GIT_PAGER", "cat")
+            .env("GIT_EXTERNAL_DIFF", "")
+            // Workers wait for each commit's output; `GIT_FLUSH=0` would make git hold
+            // it back and both sides wait forever.
+            .env("GIT_FLUSH", "1")
+            .env_remove("GIT_DIFF_OPTS");
+        // `-diff` / `binary` in a committed .gitattributes makes git print "Binary
+        // files differ" instead of the content. Reading attributes from the empty
+        // tree disables them (git >= 2.41; older versions ignore the variable).
+        if let Some(tree) = self.empty_tree {
+            cmd.env("GIT_ATTR_SOURCE", tree);
+        }
+        cmd
+    }
+
+    fn has_head(&self) -> bool {
+        self.command()
+            .args(["rev-parse", "--verify", "-q", "HEAD"])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+}
+
+/// True when `path` is a git repository whose current branch has no commits.
+pub fn is_unborn(path: &Path) -> bool {
+    Repo::open(path).is_ok_and(|r| !r.has_head())
 }
 
 /// Appends commit-selection arguments shared by `git log` and `git rev-list`.
@@ -137,12 +235,16 @@ fn push_rev_selection(cmd: &mut Command, opts: &GitScanOptions) {
     cmd.arg("--end-of-options");
     if let Some(ref rev) = opts.rev {
         cmd.arg(rev);
+    } else if !opts.all_refs {
+        cmd.arg("HEAD");
     }
+    // Keeps a revision that is also a file name from being ambiguous.
+    cmd.arg("--");
 }
 
 /// Single-process command: `git diff --cached` or a full `git log -p`.
-fn build_git_command(repo_path: &Path, opts: &GitScanOptions) -> Command {
-    let mut cmd = base_git_command(repo_path);
+fn build_git_command(repo: &Repo, opts: &GitScanOptions) -> Command {
+    let mut cmd = repo.command();
     if opts.staged {
         cmd.args(["diff", "--cached"]).args(DIFF_ARGS);
     } else {
@@ -162,8 +264,8 @@ fn build_git_command(repo_path: &Path, opts: &GitScanOptions) -> Command {
 /// can be handed out one at a time. Diffing against the first parent matches
 /// `git log --diff-merges=first-parent`; `--always` emits a header even for empty
 /// diffs so every commit is acknowledged.
-fn build_worker_command(repo_path: &Path) -> Command {
-    let mut cmd = base_git_command(repo_path);
+fn build_worker_command(repo: &Repo) -> Command {
+    let mut cmd = repo.command();
     cmd.args(["diff-tree", "-r", "--stdin", "-p", "--root", "--always"])
         .args(DIFF_ARGS)
         .arg(LOG_FORMAT);
@@ -172,14 +274,10 @@ fn build_worker_command(repo_path: &Path) -> Command {
 
 /// Lists the commits to scan, oldest first, as `diff-tree --stdin` input lines
 /// (`<sha>` for root commits, `<sha> <first-parent>` otherwise).
-fn list_commits(repo_path: &Path, opts: &GitScanOptions) -> Result<Vec<String>> {
-    let mut cmd = base_git_command(repo_path);
+fn list_commits(repo: &Repo, opts: &GitScanOptions) -> Result<Vec<String>> {
+    let mut cmd = repo.command();
     cmd.args(["rev-list", "--reverse", "--parents"]);
     push_rev_selection(&mut cmd, opts);
-    // `git log` defaults to HEAD; `git rev-list` requires an explicit revision.
-    if opts.rev.is_none() && !opts.all_refs {
-        cmd.arg("HEAD");
-    }
     let out = cmd
         .stdin(Stdio::null())
         .output()
@@ -197,54 +295,239 @@ fn list_commits(repo_path: &Path, opts: &GitScanOptions) -> Result<Vec<String>> 
         .collect())
 }
 
+/// Returns the top-level working tree directory of the git repository
+/// containing `path`, or `None` if `path` is not inside a git work tree.
+pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
+    let dir = if path.is_file() {
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    } else {
+        path
+    };
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// Files below `dir` that are tracked by git although an ignore rule matches them,
+/// relative to `dir`. Empty outside a work tree.
+pub(crate) fn tracked_but_ignored(dir: &Path) -> Vec<PathBuf> {
+    let in_work_tree = dir
+        .canonicalize()
+        .is_ok_and(|d| d.ancestors().any(|a| a.join(".git").exists()));
+    if !in_work_tree {
+        return Vec::new();
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"])
+        .stdin(Stdio::null())
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(path_from_bytes)
+        .collect()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// `.env*` files directly in `dir` that git ignores, so a scan leaves them out.
+pub fn ignored_env_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".env"))
+        .collect();
+    if names.is_empty() {
+        return names;
+    }
+    names.sort();
+    let ignored = check_ignore(dir, &names).unwrap_or_default();
+    names.retain(|n| ignored.contains(n.as_bytes()));
+    names
+}
+
+/// The names git ignores in `dir`.
+fn check_ignore(dir: &Path, names: &[String]) -> Option<HashSet<Vec<u8>>> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input = names.join("\0");
+    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    Some(out.stdout.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
+}
+
+/// Resolved git hooks directory and whether it comes from a global/system
+/// `core.hooksPath` setting (outside this repository).
+pub struct GitHooksLocation {
+    pub dir: PathBuf,
+    pub is_global: bool,
+}
+
+/// Resolves the hooks directory for the git repository at `repo_path`
+/// (honoring worktrees, submodules, and `core.hooksPath`).
+pub fn git_hooks_dir(repo_path: &Path) -> Result<GitHooksLocation> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["rev-parse", "--git-path", "hooks"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn `git`; ensure git is installed and on PATH")?;
+    if !out.status.success() {
+        bail!(
+            "not a git repository (or git failed): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let p = PathBuf::from(rel);
+    let raw_dir = if p.is_absolute() {
+        p
+    } else {
+        repo_path.join(p)
+    };
+    let dir = raw_dir.canonicalize().unwrap_or(raw_dir);
+
+    let scope_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["config", "--show-scope", "--get", "core.hooksPath"])
+        .stdin(Stdio::null())
+        .output()
+        .ok();
+    let is_global = scope_out.is_some_and(|o| {
+        if !o.status.success() {
+            return false;
+        }
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.starts_with("global\t") || s.starts_with("system\t")
+    });
+
+    Ok(GitHooksLocation { dir, is_global })
+}
+
 #[derive(Default)]
 struct StreamResult {
     findings: Vec<Finding>,
     commits: usize,
     bytes: u64,
+    /// Files git shows no diff for because they look binary.
+    binary: Vec<BinaryFile>,
     files: HashSet<String>,
 }
 
-/// Added lines of one file within one commit, scanned as a batch so a single
-/// `RegexSet` pass can reject the whole file-diff (the common case).
+/// A file added or changed in a commit (or staged) that git considers binary. UTF-16
+/// text is among them.
+struct BinaryFile {
+    path: String,
+    oid: String,
+    commit: Option<CommitInfo>,
+}
+
+/// Added lines of one contiguous diff hunk within one commit, scanned as a batch
+/// so a single `RegexSet` pass rejects clean hunks and `WholeBuffer` rules can
+/// match multi-line secrets (seed phrases, `.netrc`, wallets, password exports).
+#[derive(Default)]
 struct PendingLines {
     text: String,
-    lines: Vec<(usize, usize, usize)>, // (start, end, line number)
+    line_numbers: Vec<usize>,
 }
 
 impl PendingLines {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            lines: Vec::new(),
-        }
-    }
-
     fn push(&mut self, line: &str, line_num: usize) {
-        let start = self.text.len();
         self.text.push_str(line);
-        self.lines.push((start, self.text.len(), line_num));
         self.text.push('\n');
+        self.line_numbers.push(line_num);
     }
 
+    /// Scans the batch. With `more_follows` its last lines are kept and scanned again
+    /// with what comes next, so a value spanning the split is seen whole.
     #[allow(clippy::too_many_arguments)]
     fn flush(
         &mut self,
+        more_follows: bool,
         path: &str,
         commit: Option<&CommitInfo>,
         engine: &RuleEngine,
         cfg: &ScanConfig,
         out: &mut Vec<Finding>,
     ) {
-        if !self.lines.is_empty() && engine.regex_set.is_match(&self.text) {
-            for &(s, e, n) in &self.lines {
-                scan_line(&self.text[s..e], n, path, commit, engine, cfg, out);
+        let mut found = Vec::new();
+        scan_buffer(&self.text, Some(&self.line_numbers), path, commit, engine, cfg, &mut found);
+        let keep_from = if more_follows { self.tail_start() } else { self.line_numbers.len() };
+        match self.line_numbers.get(keep_from) {
+            Some(&first_kept) => {
+                found.retain(|f| f.line < first_kept);
+                let cut = self.text.len()
+                    - self.text.split_inclusive('\n').skip(keep_from).map(str::len).sum::<usize>();
+                self.text.drain(..cut);
+                self.line_numbers.drain(..keep_from);
+            }
+            None => {
+                self.text.clear();
+                self.line_numbers.clear();
             }
         }
-        self.text.clear();
-        self.lines.clear();
+        out.extend(found);
+    }
+
+    /// Index of the first of the last lines that together fit [`KEPT_TAIL`].
+    fn tail_start(&self) -> usize {
+        let mut size = 0;
+        let kept = self
+            .text
+            .split_inclusive('\n')
+            .rev()
+            .take_while(|l| {
+                size += l.len();
+                size <= KEPT_TAIL
+            })
+            .count();
+        self.line_numbers.len() - kept
     }
 }
+
+/// How much of a full batch is scanned again with the next one.
+const KEPT_TAIL: usize = 8 * 1024;
 
 /// Parses a `git log -p` / `git diff` stream and scans every added line.
 fn scan_diff_stream<R: Read>(
@@ -256,6 +539,7 @@ fn scan_diff_stream<R: Read>(
 ) -> Result<StreamResult> {
     let mut reader = BufReader::with_capacity(256 * 1024, stdout);
     let mut res = StreamResult::default();
+    let flush_limit = (cfg.max_file_size as usize).max(64 * 1024);
 
     let mut current_commit: Option<CommitInfo> = None;
     let mut current_file = String::new();
@@ -264,7 +548,29 @@ fn scan_diff_stream<R: Read>(
     // True between a `diff --git` line and the first `@@` hunk header: only there
     // are `+++ ` lines file headers rather than added content starting with "++".
     let mut in_file_header = staged;
-    let mut pending = PendingLines::new();
+    // True between a commit header and its first diff, where the message is.
+    let mut in_message = false;
+    let mut git_path: Option<String> = None;
+    let mut new_oid = String::new();
+    let mut pending = PendingLines::default();
+    macro_rules! flush {
+        ($more_follows:expr) => {{
+            let before = res.findings.len();
+            pending.flush(
+                $more_follows,
+                &current_file,
+                current_commit.as_ref(),
+                engine,
+                cfg,
+                &mut res.findings,
+            );
+            if let Some(p) = &cfg.progress {
+                if res.findings.len() > before {
+                    p.record_findings(&res.findings[before..]);
+                }
+            }
+        }};
+    }
 
     let mut raw_buf: Vec<u8> = Vec::with_capacity(1024);
     loop {
@@ -274,6 +580,9 @@ fn scan_diff_stream<R: Read>(
             break;
         }
         res.bytes += n as u64;
+        if let Some(p) = &cfg.progress {
+            p.bytes_scanned.fetch_add(n as u64, Ordering::Relaxed);
+        }
 
         while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
             raw_buf.pop();
@@ -285,6 +594,10 @@ fn scan_diff_stream<R: Read>(
             if let Some(added) = line.strip_prefix('+') {
                 if !skip_current_file {
                     pending.push(added, current_line);
+                    // Keep memory bounded on huge committed dumps / generated files.
+                    if pending.text.len() >= flush_limit {
+                        flush!(true);
+                    }
                 }
                 current_line = current_line.saturating_add(1);
                 continue;
@@ -292,24 +605,48 @@ fn scan_diff_stream<R: Read>(
         }
 
         if let Some(rest) = line.strip_prefix(COMMIT_MARKER) {
-            pending.flush(&current_file, current_commit.as_ref(), engine, cfg, &mut res.findings);
-            let mut parts = rest.splitn(4, '\x1f');
+            flush!(false);
+            let mut parts = rest.splitn(4, '\x1f').map(str::to_string);
+            let mut next = || parts.next().unwrap_or_default();
+            let (sha, author, date, raw_subject) = (next(), next(), next(), next());
+            let safe_subject = redact_text(&raw_subject, engine, cfg);
             current_commit = Some(CommitInfo {
-                sha: parts.next().unwrap_or_default().to_string(),
-                author: parts.next().unwrap_or_default().to_string(),
-                date: parts.next().unwrap_or_default().to_string(),
-                subject: parts.next().unwrap_or_default().to_string(),
+                sha,
+                author,
+                date,
+                subject: if cfg.redact { &safe_subject } else { &raw_subject }.clone(),
+                raw_subject,
+                safe_subject,
             });
             res.commits += 1;
+            if let Some(p) = &cfg.progress {
+                p.commits_scanned.fetch_add(1, Ordering::Relaxed);
+                p.set_current(current_commit.as_ref().map_or("", |c| &c.sha[..c.sha.len().min(10)]));
+            }
             on_commit();
-            current_file.clear();
-            skip_current_file = true;
+            current_file = COMMIT_MESSAGE.to_string();
+            skip_current_file = cfg.is_path_allowed(COMMIT_MESSAGE);
+            current_line = 1;
+            in_message = true;
             in_file_header = false;
             continue;
         }
 
+        if in_message {
+            if let Some(text) = line.strip_prefix(' ') {
+                if !skip_current_file && !is_trailer(text) {
+                    pending.push(text, current_line);
+                }
+                current_line += 1;
+                continue;
+            }
+        }
+
         if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
-            pending.flush(&current_file, current_commit.as_ref(), engine, cfg, &mut res.findings);
+            flush!(false);
+            git_path = line.strip_prefix("diff --git ").and_then(diff_git_path);
+            new_oid.clear();
+            in_message = false;
             in_file_header = true;
             current_file.clear();
             skip_current_file = true;
@@ -321,7 +658,7 @@ fn scan_diff_stream<R: Read>(
                 match parse_new_file_header(rest) {
                     Some(path) => {
                         res.files.insert(path.clone());
-                        skip_current_file = cfg.allowlist.is_path_allowed(&path)
+                        skip_current_file = cfg.is_path_allowed(&path)
                             || (!cfg.skip_default_excludes
                                 && is_default_skipped_path(Path::new(&path)));
                         current_file = path;
@@ -337,19 +674,204 @@ fn scan_diff_stream<R: Read>(
             if line.starts_with("@@") {
                 in_file_header = false;
             } else {
+                if let Some(ids) = line.strip_prefix("index ") {
+                    let new = ids.split_once("..").map_or("", |(_, new)| new);
+                    new_oid = new.split(' ').next().unwrap_or_default().to_string();
+                } else if line.starts_with("Binary files ") {
+                    let deleted = new_oid.bytes().all(|b| b == b'0');
+                    if let Some(path) = git_path.take().filter(|_| !deleted) {
+                        res.files.insert(path.clone());
+                        res.binary.push(BinaryFile {
+                            path,
+                            oid: std::mem::take(&mut new_oid),
+                            commit: current_commit.clone(),
+                        });
+                    }
+                }
                 continue;
             }
         }
 
         if line.starts_with("@@") {
+            flush!(false);
             if let Some(start_line) = parse_hunk_new_start(&line) {
                 current_line = start_line;
             }
         }
     }
-    pending.flush(&current_file, current_commit.as_ref(), engine, cfg, &mut res.findings);
+    flush!(false);
     Ok(res)
 }
+
+/// Most bytes of binary files read from the object database per scan.
+const BINARY_BUDGET: u64 = 512 * 1024 * 1024;
+
+/// What became of the files git shows no diff for.
+#[derive(Default)]
+struct BinaryResult {
+    findings: Vec<Finding>,
+    skipped: usize,
+    unscanned: Vec<Unscanned>,
+}
+
+/// Scans files git considers binary that are in fact text: UTF-16 has a NUL in every
+/// other byte, so git never shows a diff for it.
+fn scan_binary_files(
+    repo: &Repo,
+    files: Vec<BinaryFile>,
+    all_occurrences: bool,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+) -> Result<BinaryResult> {
+    let mut res = BinaryResult::default();
+    let mut group_idx: HashMap<(String, String), Option<usize>> = HashMap::new();
+    let mut wanted: Vec<BinaryFile> = Vec::new();
+    let mut extra_commits: Vec<Vec<Option<CommitInfo>>> = Vec::new();
+    for f in files {
+        let key = (f.oid.clone(), f.path.clone());
+        if let Some(&slot) = group_idx.get(&key) {
+            if all_occurrences {
+                if let Some(i) = slot {
+                    extra_commits[i].push(f.commit);
+                }
+            }
+            continue;
+        }
+        let excluded = cfg.is_path_allowed(&f.path)
+            || (!cfg.skip_default_excludes && is_default_skipped_path(Path::new(&f.path)));
+        if excluded {
+            group_idx.insert(key, None);
+            res.skipped += 1;
+        } else {
+            let idx = wanted.len();
+            group_idx.insert(key, Some(idx));
+            wanted.push(f);
+            extra_commits.push(Vec::new());
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(res);
+    }
+
+    // Sizes first, so nothing huge is read only to be thrown away.
+    let mut sizes: Vec<u64> = Vec::with_capacity(wanted.len());
+    cat_file(repo, "--batch-check=%(objectsize)", &wanted, |reader| {
+        let mut line = String::new();
+        for _ in &wanted {
+            line.clear();
+            reader.read_line(&mut line)?;
+            sizes.push(line.trim().parse().unwrap_or(u64::MAX)); // missing object
+        }
+        Ok(())
+    })?;
+    let mut budget = BINARY_BUDGET;
+    let mut selected = Vec::new();
+    let mut selected_extras = Vec::new();
+    for ((file, extras), size) in wanted.into_iter().zip(extra_commits).zip(sizes) {
+        if size <= cfg.max_file_size && size <= budget {
+            budget -= size;
+            selected.push(file);
+            selected_extras.push(extras);
+        } else if size == u64::MAX || size <= cfg.max_file_size {
+            res.unscanned.push(Unscanned {
+                path: file.path,
+                reason: "binary file not read".into(),
+            });
+        } else {
+            res.skipped += 1;
+        }
+    }
+
+    cat_file(repo, "--batch", &selected, |reader| {
+        let mut buf = Vec::new();
+        for (file, extras) in selected.iter().zip(&selected_extras) {
+            let mut header = String::new();
+            reader.read_line(&mut header)?;
+            let size = header.trim().rsplit(' ').next().and_then(|s| s.parse::<u64>().ok());
+            let Some(size) = size else {
+                res.skipped += 1;
+                continue;
+            };
+            buf.clear();
+            reader.by_ref().take(size).read_to_end(&mut buf)?;
+            reader.read_exact(&mut [0])?; // newline after the object
+            match decode_text(&buf) {
+                Some(text) => {
+                    let mut found = Vec::new();
+                    scan_buffer(
+                        &text,
+                        None,
+                        &file.path,
+                        file.commit.as_ref(),
+                        engine,
+                        cfg,
+                        &mut found,
+                    );
+                    let before = res.findings.len();
+                    if !extras.is_empty() && !found.is_empty() {
+                        for commit in extras {
+                            for f in &found {
+                                let mut dup = f.clone();
+                                dup.commit = commit.clone();
+                                res.findings.push(dup);
+                            }
+                        }
+                    }
+                    res.findings.extend(found);
+                    if let Some(p) = &cfg.progress {
+                        if res.findings.len() > before {
+                            p.record_findings(&res.findings[before..]);
+                        }
+                    }
+                }
+                None => res.skipped += 1,
+            }
+        }
+        Ok(())
+    })?;
+    Ok(res)
+}
+
+/// Runs `git cat-file` over the given objects and hands its output to `read`.
+fn cat_file(
+    repo: &Repo,
+    mode: &str,
+    files: &[BinaryFile],
+    read: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut child = repo
+        .command()
+        // Missing objects of a partial clone are reported, not downloaded.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["cat-file", mode])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to spawn `git`; ensure git is installed and on PATH")?;
+    let mut stdin = child.stdin.take().context("failed to capture git stdin")?;
+    let stdout = child.stdout.take().context("failed to capture git stdout")?;
+    let result = std::thread::scope(|scope| {
+        // Separate thread: git blocks writing output while we would block writing ids.
+        scope.spawn(move || {
+            for f in files {
+                if writeln!(stdin, "{}", f.oid).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+        read(&mut reader)
+        // Dropping the reader closes the pipe, so git cannot keep the writer waiting.
+    });
+    let _ = child.wait();
+    result.context("failed to read objects from git")
+}
+
 
 /// Runs a single git process and scans its stdout.
 fn run_and_scan(
@@ -400,7 +922,7 @@ const WORKER_IN_FLIGHT: usize = 2;
 /// and feeds them to its own `git diff-tree --stdin`, claiming the next only after
 /// git acknowledges an earlier one.
 fn run_worker(
-    repo_path: &Path,
+    repo: &Repo,
     commits: &[String],
     next: &AtomicUsize,
     engine: &RuleEngine,
@@ -409,7 +931,7 @@ fn run_worker(
     use std::io::Write;
     use std::sync::mpsc;
 
-    let mut cmd = build_worker_command(repo_path);
+    let mut cmd = build_worker_command(repo);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -481,27 +1003,35 @@ pub fn scan_git(
     opts: &GitScanOptions,
 ) -> Result<ScanReport> {
     let start = Instant::now();
+    let repo = Repo::open(repo_path)?;
+    cfg.tally.reset();
 
     let threads = cfg
         .threads
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
         .max(1);
 
+    let mut commit_order: Vec<String> = Vec::new();
     let results: Vec<StreamResult> = if opts.staged {
-        vec![run_and_scan(build_git_command(repo_path, opts), true, engine, cfg)?]
+        vec![run_and_scan(build_git_command(&repo, opts), true, engine, cfg)?]
+    } else if opts.rev.is_none() && !opts.all_refs && !repo.has_head() {
+        Vec::new() // no commits yet
     } else {
-        let commits = if threads > 1 {
-            list_commits(repo_path, opts)?
-        } else {
-            Vec::new()
-        };
+        let commits = list_commits(&repo, opts)?;
+        if let Some(p) = &cfg.progress {
+            p.commits_total.store(commits.len(), Ordering::Relaxed);
+        }
+        commit_order = commits
+            .iter()
+            .map(|l| l.split(' ').next().unwrap_or_default().to_string())
+            .collect();
         if threads > 1 && commits.len() >= PARALLEL_COMMIT_THRESHOLD {
             let next = AtomicUsize::new(0);
             let worker_results: Vec<Result<StreamResult>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = (0..threads.min(commits.len()))
                         .map(|_| {
-                            scope.spawn(|| run_worker(repo_path, &commits, &next, engine, cfg))
+                            scope.spawn(|| run_worker(&repo, &commits, &next, engine, cfg))
                         })
                         .collect();
                     handles
@@ -511,16 +1041,14 @@ pub fn scan_git(
                 });
             // Workers interleave commits, so restore global oldest-first order
             // (stable, keeping file/line order within a commit) before dedup.
-            let order: HashMap<&str, usize> = commits
-                .iter()
-                .enumerate()
-                .map(|(i, l)| (l.split(' ').next().unwrap_or(l.as_str()), i))
-                .collect();
+            let order: HashMap<&str, usize> =
+                commit_order.iter().enumerate().map(|(i, sha)| (sha.as_str(), i)).collect();
             let mut merged = StreamResult::default();
             for r in worker_results {
                 let r = r?;
                 merged.commits += r.commits;
                 merged.bytes += r.bytes;
+                merged.binary.extend(r.binary);
                 merged.files.extend(r.files);
                 merged.findings.extend(r.findings);
             }
@@ -530,40 +1058,70 @@ pub fn scan_git(
                     .and_then(|c| order.get(c.sha.as_str()).copied())
                     .unwrap_or(usize::MAX)
             });
+            merged.binary.sort_by_key(|b| {
+                b.commit
+                    .as_ref()
+                    .and_then(|c| order.get(c.sha.as_str()).copied())
+                    .unwrap_or(usize::MAX)
+            });
             vec![merged]
         } else {
-            vec![run_and_scan(build_git_command(repo_path, opts), false, engine, cfg)?]
+            vec![run_and_scan(build_git_command(&repo, opts), false, engine, cfg)?]
         }
     };
 
     let mut commits_scanned = 0;
     let mut bytes_scanned = 0;
     let mut files_seen: HashSet<String> = HashSet::new();
-    let mut seen_fingerprints: HashSet<String> = HashSet::new();
+    // Unkeyed PII fingerprints hash only the redacted form, so the value is part of
+    // the key: two different cards ending in the same digits are two findings.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut findings: Vec<Finding> = Vec::new();
+    let mut hits: Vec<Finding> = Vec::new();
+    let mut binary: Vec<BinaryFile> = Vec::new();
     // Chunks are contiguous and processed results are kept in chunk order, so this
     // walk is oldest-first across the whole history.
     for r in results {
         commits_scanned += r.commits;
         bytes_scanned += r.bytes;
         files_seen.extend(r.files);
-        for hit in r.findings {
-            if opts.all_occurrences || seen_fingerprints.insert(hit.fingerprint.clone()) {
-                findings.push(hit);
-            }
+        binary.extend(r.binary);
+        hits.extend(r.findings);
+    }
+    let binary = scan_binary_files(&repo, binary, opts.all_occurrences, engine, cfg)?;
+    if !binary.findings.is_empty() {
+        // Merge by commit, oldest first (stable: order within a commit is kept).
+        hits.extend(binary.findings);
+        let order: HashMap<&str, usize> =
+            commit_order.iter().enumerate().map(|(i, sha)| (sha.as_str(), i)).collect();
+        hits.sort_by_key(|f| {
+            f.commit
+                .as_ref()
+                .and_then(|c| order.get(c.sha.as_str()).copied())
+                .unwrap_or(usize::MAX)
+        });
+    }
+    for hit in hits {
+        if opts.all_occurrences || seen.insert((hit.fingerprint.clone(), hit.raw_secret.clone())) {
+            findings.push(hit);
         }
     }
 
     sort_and_dedup_findings(&mut findings);
+    let baselined_count = cfg.apply_baseline(&mut findings);
 
     let stats = ScanStats {
         files_scanned: files_seen.len(),
-        files_skipped: 0,
+        files_skipped: binary.skipped,
         archives_scanned: 0,
         emails_scanned: 0,
         bytes_scanned,
         commits_scanned,
         findings_count: findings.len(),
+        baselined_count,
+        suppressed_count: cfg.tally.suppressed(),
+        allowlisted_count: cfg.tally.allowlisted(),
+        unscanned: binary.unscanned,
         duration_ms: start.elapsed().as_millis(),
     };
 
@@ -579,6 +1137,29 @@ mod tests {
         assert_eq!(parse_hunk_new_start("@@ -0,0 +1,5 @@"), Some(1));
         assert_eq!(parse_hunk_new_start("@@ -12,3 +45,7 @@ fn foo()"), Some(45));
         assert_eq!(parse_hunk_new_start("@@ -1 +99 @@"), Some(99));
+    }
+
+    #[test]
+    fn test_diff_git_path() {
+        for (rest, want) in [
+            ("a/x b/x", Some("x")),
+            ("a/with and space b/with and space", Some("with and space")),
+            ("a/a b/b b/a b/b", Some("a b/b")),
+            (r#""a/caf\303\251.bin" "b/caf\303\251.bin""#, Some("café.bin")),
+            ("a/x b/y", None),
+            ("", None),
+            ("é", None),
+        ] {
+            assert_eq!(diff_git_path(rest).as_deref(), want, "{rest}");
+        }
+    }
+
+    #[test]
+    fn test_is_trailer() {
+        assert!(is_trailer("Signed-off-by: A <a@b.c>") && is_trailer("Co-authored-by: X"));
+        for line in ["leaked by: me", "-by: x y", "token=abc -by: x", "by: x"] {
+            assert!(!is_trailer(line), "{line}");
+        }
     }
 
     #[test]

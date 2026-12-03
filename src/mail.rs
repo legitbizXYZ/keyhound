@@ -10,11 +10,11 @@
 
 use crate::archive::{detect_archive_kind, scan_archive_bytes, ArchiveScanResult};
 use crate::filter::{decode_text, is_default_skipped_path};
-use crate::model::Finding;
+use crate::model::{Finding, Unscanned};
 use crate::rules::RuleEngine;
-use crate::scanner::{scan_text, ScanConfig};
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read};
+use crate::scanner::{is_text, scan_text, too_large, ScanConfig};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 /// Maximum nesting of multiparts / forwarded messages / attachments to descend.
@@ -76,7 +76,18 @@ pub struct MailScanResult {
     pub parts_scanned: usize,
     pub parts_skipped: usize,
     pub bytes_scanned: u64,
+    pub unscanned: Vec<Unscanned>,
     pub findings: Vec<Finding>,
+}
+
+impl MailScanResult {
+    fn not_scanned(&mut self, path: &str, reason: impl Into<String>) {
+        self.parts_skipped += 1;
+        self.unscanned.push(Unscanned {
+            path: path.to_string(),
+            reason: reason.into(),
+        });
+    }
 }
 
 /// Streams a mail file or mailbox from `reader` and scans every message.
@@ -86,6 +97,24 @@ pub fn scan_mail_reader<R: Read>(
     engine: &RuleEngine,
     cfg: &ScanConfig,
     depth: usize,
+) -> MailScanResult {
+    scan_mail_reader_nested(reader, display_path, engine, cfg, depth, 0, None)
+}
+
+/// Like [`scan_mail_reader`], tracking MIME nesting depth and archive nesting
+/// depth independently so zip/tar attachments inside forwarded or nested
+/// multipart emails are not falsely capped by `archive::MAX_NESTING_DEPTH`.
+/// When `shared_budget` is `Some`, decoded parts share the enclosing container's
+/// decompression budget.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_mail_reader_nested<R: Read>(
+    reader: R,
+    display_path: &str,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    mime_depth: usize,
+    archive_depth: usize,
+    mut shared_budget: Option<&mut u64>,
 ) -> MailScanResult {
     let mut reader = BufReader::with_capacity(256 * 1024, reader);
     let mut res = MailScanResult::default();
@@ -98,31 +127,52 @@ pub fn scan_mail_reader<R: Read>(
     let mut is_mbox = false;
     let mut prev_blank = true;
     let mut truncated = false;
+    let mut msg_started = false;
     let mut msg_index = 0usize;
+    let mut emlx_remaining: Option<u64> = None;
 
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if emlx_remaining == Some(0) {
+            break;
         }
+        let line_cut = match read_line_capped(&mut reader, &mut line, cap) {
+            Ok((0, _)) => break,
+            Ok((n, cut)) => {
+                res.bytes_scanned += n;
+                cut
+            }
+            Err(e) => {
+                res.not_scanned(display_path, format!("unreadable after line {line_no}: {e}"));
+                break;
+            }
+        };
         line_no += 1;
-        res.bytes_scanned += line.len() as u64;
 
+        let content = trim_cr(strip_lf(&line));
         if line_no == 1 {
             if line.starts_with(b"From ") {
                 is_mbox = true;
-            } else if trim_cr(strip_lf(&line)).iter().all(u8::is_ascii_digit)
-                && !strip_lf(&line).is_empty()
-            {
+            } else if !content.is_empty() && content.iter().all(u8::is_ascii_digit) {
                 // Apple Mail `.emlx`: the first line is the message byte count.
+                emlx_remaining = std::str::from_utf8(content)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok());
                 msg_start_line = 2;
                 continue;
             }
         }
 
+        if let Some(ref mut rem) = emlx_remaining {
+            if (line.len() as u64) >= *rem {
+                line.truncate(*rem as usize);
+                *rem = 0;
+            } else {
+                *rem -= line.len() as u64;
+            }
+        }
+
         let content = trim_cr(strip_lf(&line));
-        if is_mbox && prev_blank && content.starts_with(b"From ") && !msg.is_empty() {
+        if is_mbox && prev_blank && content.starts_with(b"From ") && msg_started {
             msg_index += 1;
             process_message(
                 &msg,
@@ -133,7 +183,9 @@ pub fn scan_mail_reader<R: Read>(
                 display_path,
                 engine,
                 cfg,
-                depth,
+                mime_depth,
+                archive_depth,
+                shared_budget.as_deref_mut(),
                 &mut res,
             );
             msg.clear();
@@ -141,14 +193,21 @@ pub fn scan_mail_reader<R: Read>(
             msg_start_line = line_no;
         }
         prev_blank = content.is_empty();
+        msg_started = true;
+        truncated |= line_cut;
 
-        if msg.len() + line.len() <= cap {
+        // Once a line is dropped, drop the rest too: later lines would otherwise be
+        // reported at the wrong line numbers.
+        if !truncated && msg.len() + line.len() <= cap {
             msg.extend_from_slice(&line);
         } else {
             truncated = true;
+            if !is_mbox {
+                break; // nothing more to find in this message
+            }
         }
     }
-    if !msg.is_empty() {
+    if !msg.is_empty() || (msg_started && truncated) {
         msg_index += 1;
         process_message(
             &msg,
@@ -159,11 +218,40 @@ pub fn scan_mail_reader<R: Read>(
             display_path,
             engine,
             cfg,
-            depth,
+            mime_depth,
+            archive_depth,
+            shared_budget,
             &mut res,
         );
     }
     res
+}
+
+/// Reads one line into `line`, keeping at most `cap` bytes of it: a mailbox without line
+/// breaks must not be read into memory whole. Returns the bytes consumed and whether the
+/// line was cut.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    cap: usize,
+) -> io::Result<(u64, bool)> {
+    line.clear();
+    let mut total = reader.by_ref().take(cap as u64).read_until(b'\n', line)? as u64;
+    if line.last() == Some(&b'\n') || (total as usize) < cap {
+        return Ok((total, false));
+    }
+    let mut rest = Vec::new();
+    loop {
+        rest.clear();
+        let n = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut rest)? as u64;
+        total += n;
+        if n == 0 || rest.last() == Some(&b'\n') {
+            return Ok((total, true));
+        }
+        if total > (cap as u64).max(1 << 20).saturating_mul(4) {
+            return Ok((total, true)); // the rest is picked up as further (dropped) lines
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,19 +264,34 @@ fn process_message(
     display_path: &str,
     engine: &RuleEngine,
     cfg: &ScanConfig,
-    depth: usize,
+    mime_depth: usize,
+    archive_depth: usize,
+    shared_budget: Option<&mut u64>,
     res: &mut MailScanResult,
 ) {
     res.messages += 1;
+    let msg_path = if is_mbox {
+        format!("{display_path}::msg-{index}")
+    } else {
+        display_path.to_string()
+    };
     if truncated {
-        res.parts_skipped += 1;
+        res.not_scanned(&msg_path, "over --max-archive-size, rest of message not read");
+    }
+    if msg.is_empty() {
+        return;
     }
 
     // 1. Raw pass: headers and unencoded bodies, with file line numbers.
     let mut raw = Vec::new();
     let text = String::from_utf8_lossy(msg);
     scan_text(&text, display_path, engine, cfg, &mut raw);
+    let mut raw_lines: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for f in &mut raw {
+        raw_lines
+            .entry((f.rule_id.clone(), f.raw_secret.clone()))
+            .or_default()
+            .push(f.line);
         f.line += start_line - 1;
     }
     let mut seen: HashSet<(String, String)> = raw
@@ -197,42 +300,57 @@ fn process_message(
         .collect();
     res.findings.extend(raw);
 
-    if depth >= MAX_MIME_DEPTH {
+    if mime_depth >= MAX_MIME_DEPTH {
         return;
     }
 
     // 2. Decoded pass: base64 / quoted-printable parts and attachments.
-    let msg_path = if is_mbox {
-        format!("{display_path}::msg-{index}")
-    } else {
-        display_path.to_string()
-    };
+    let mut local_budget = cfg.max_archive_bytes;
+    let budget = shared_budget.unwrap_or(&mut local_budget);
     let mut walker = Walker {
         engine,
         cfg,
-        budget: cfg.max_archive_bytes,
+        budget,
         part_counter: 0,
+        archive_depth,
         msg_path: &msg_path,
+        msg,
+        raw_lines: &raw_lines,
+        depth_reported: false,
         res,
         seen: &mut seen,
     };
-    walker.walk_entity(msg, depth);
+    walker.walk_entity(msg, mime_depth);
 }
 
 struct Walker<'a> {
     engine: &'a RuleEngine,
     cfg: &'a ScanConfig,
-    budget: u64,
+    budget: &'a mut u64,
     part_counter: usize,
+    archive_depth: usize,
     msg_path: &'a str,
+    /// The raw message, and on which of its lines the raw pass found what.
+    msg: &'a [u8],
+    raw_lines: &'a HashMap<(String, String), Vec<usize>>,
+    depth_reported: bool,
     res: &'a mut MailScanResult,
-    /// `(rule_id, value)` pairs already reported for this message.
+    /// `(rule_id, value)` pairs already reported in inline/raw parts of this message.
     seen: &'a mut HashSet<(String, String)>,
 }
 
 impl Walker<'_> {
     fn walk_entity(&mut self, entity: &[u8], depth: usize) {
-        if depth >= MAX_MIME_DEPTH || self.budget == 0 {
+        if depth >= MAX_MIME_DEPTH || *self.budget == 0 {
+            if !self.depth_reported && !trim_ascii_ws(entity).is_empty() {
+                self.depth_reported = true;
+                let reason = if *self.budget == 0 {
+                    "over --max-archive-size, remaining parts not read"
+                } else {
+                    "nested too deep, inner parts not decoded"
+                };
+                self.res.not_scanned(self.msg_path, reason);
+            }
             return;
         }
         let (head, body) = split_header_body(entity);
@@ -249,13 +367,51 @@ impl Walker<'_> {
 
         if h.content_type == "message/rfc822" || h.content_type == "message/global" {
             match decode_body(body, &h.transfer_encoding) {
-                Some(inner) => self.walk_entity(&inner, depth + 1),
+                Some(inner) => {
+                    self.part_counter += 1;
+                    let name = h
+                        .filename
+                        .clone()
+                        .map(|n| n.replace("::", "_"))
+                        .unwrap_or_else(|| format!("part-{}.eml", self.part_counter));
+                    let part_path = format!("{}::{}", self.msg_path, name);
+                    let by_name = self.cfg.allowlist.is_path_allowed(&name);
+                    if by_name {
+                        self.cfg.tally_allowed_path(&part_path);
+                    }
+                    if by_name || self.cfg.is_path_allowed(&part_path) {
+                        self.res.parts_skipped += 1;
+                        return;
+                    }
+                    let len = inner.len() as u64;
+                    if len > *self.budget {
+                        self.res.not_scanned(&part_path, "over --max-archive-size");
+                        *self.budget = 0;
+                        return;
+                    }
+                    *self.budget -= len;
+                    let sub = scan_mail_reader_nested(
+                        &inner[..],
+                        &part_path,
+                        self.engine,
+                        self.cfg,
+                        depth + 1,
+                        self.archive_depth,
+                        Some(self.budget),
+                    );
+                    self.res.messages += sub.messages;
+                    self.res.parts_scanned += sub.parts_scanned;
+                    self.res.parts_skipped += sub.parts_skipped;
+                    self.res.unscanned.extend(sub.unscanned);
+                    self.res.findings.extend(sub.findings);
+                }
                 None => self.walk_entity(body, depth + 1),
             }
             return;
         }
 
         self.part_counter += 1;
+        let is_named_attachment = h.filename.is_some();
         let name = h
             .filename
             .clone()
@@ -268,18 +424,11 @@ impl Walker<'_> {
                 )
             });
 
-        let decoded = decode_body(body, &h.transfer_encoding);
         let is_archive = detect_archive_kind(Path::new(&name)).is_some();
-        let is_nested_mail = is_mail_path(Path::new(&name));
-
-        // Unencoded text parts were already covered by the raw pass; only
-        // unencoded *attachments* that need unpacking (archives, .eml) remain.
-        let data: &[u8] = match decoded.as_deref() {
-            Some(d) => d,
-            None if is_archive || is_nested_mail => body,
-            None => return,
-        };
-
+        if is_archive && !self.cfg.scan_archives {
+            self.res.parts_skipped += 1;
+            return;
+        }
         let media = h.content_type.split('/').next().unwrap_or("");
         if matches!(media, "image" | "audio" | "video" | "font")
             || (!is_archive
@@ -290,52 +439,73 @@ impl Walker<'_> {
             return;
         }
 
+        let decoded = decode_body(body, &h.transfer_encoding);
+        let is_nested_mail = is_mail_path(Path::new(&name));
+
+        // Unencoded text parts were already covered by the raw pass; only
+        // unencoded *attachments* that need unpacking (archives, .eml) remain.
+        let data: &[u8] = match decoded.as_deref() {
+            Some(d) => d,
+            None if is_archive || is_nested_mail => body,
+            None => return,
+        };
+
         let part_path = format!("{}::{}", self.msg_path, name);
-        if self.cfg.allowlist.is_path_allowed(&part_path)
-            || self.cfg.allowlist.is_path_allowed(&name)
-        {
+        let by_name = self.cfg.allowlist.is_path_allowed(&name);
+        if by_name {
+            self.cfg.tally_allowed_path(&part_path);
+        }
+        if by_name || self.cfg.is_path_allowed(&part_path) {
             self.res.parts_skipped += 1;
             return;
         }
         let len = data.len() as u64;
-        if len > self.budget {
-            self.res.parts_skipped += 1;
-            self.budget = 0;
+        if len > *self.budget {
+            self.res.not_scanned(&part_path, "over --max-archive-size");
+            *self.budget = 0;
             return;
         }
-        self.budget -= len;
+        *self.budget -= len;
 
         let mut found = Vec::new();
         if let Some(kind) = detect_archive_kind(Path::new(&name)) {
-            if !self.cfg.scan_archives {
-                self.res.parts_skipped += 1;
-                return;
-            }
             let mut sub = ArchiveScanResult::default();
-            let mut budget = self.budget;
             scan_archive_bytes(
                 data,
                 kind,
                 &part_path,
                 self.engine,
                 self.cfg,
-                depth + 1,
-                &mut budget,
+                self.archive_depth,
+                self.budget,
                 &mut sub,
             );
-            self.budget = budget;
             self.res.parts_scanned += sub.entries_scanned;
             self.res.parts_skipped += sub.entries_skipped;
             self.res.messages += sub.messages;
+            self.res.unscanned.extend(sub.unscanned);
             found = sub.findings;
         } else if is_nested_mail || h.content_type.starts_with("message/") {
-            let sub = scan_mail_reader(data, &part_path, self.engine, self.cfg, depth + 1);
+            let sub = scan_mail_reader_nested(
+                data,
+                &part_path,
+                self.engine,
+                self.cfg,
+                depth + 1,
+                self.archive_depth,
+                Some(self.budget),
+            );
             self.res.messages += sub.messages;
             self.res.parts_scanned += sub.parts_scanned;
             self.res.parts_skipped += sub.parts_skipped;
+            self.res.unscanned.extend(sub.unscanned);
             found = sub.findings;
         } else if len > self.cfg.max_file_size {
-            self.res.parts_skipped += 1;
+            if is_text(&data[..data.len().min(8192)]) {
+                self.res.not_scanned(&part_path, too_large(len));
+            } else {
+                self.res.parts_skipped += 1;
+            }
             return;
         } else {
             match decode_text(data) {
@@ -350,11 +520,35 @@ impl Walker<'_> {
             }
         }
 
+        let own_lines = self.lines_of(body);
         for f in found {
-            if self.seen.insert((f.rule_id.clone(), f.raw_secret.clone())) {
+            let key = (f.rule_id.clone(), f.raw_secret.clone());
+            // Distinct named attachments (e.g. two keystores, two private keys, or
+            // an attachment whose PEM header was also mentioned in the email body)
+            // are independent files and must not suppress each other. Only what the raw
+            // pass saw in this very part is the same occurrence.
+            let is_new = if is_named_attachment {
+                !own_lines.as_ref().is_some_and(|lines| {
+                    self.raw_lines.get(&key).is_some_and(|l| l.iter().any(|n| lines.contains(n)))
+                })
+            } else {
+                self.seen.insert(key)
+            };
+            if is_new {
                 self.res.findings.push(f);
             }
         }
+    }
+
+    /// Line numbers `part` occupies in the raw message, or `None` when it was decoded
+    /// out of another part.
+    fn lines_of(&self, part: &[u8]) -> Option<std::ops::RangeInclusive<usize>> {
+        let base = self.msg.as_ptr() as usize;
+        let start = (part.as_ptr() as usize).checked_sub(base)?;
+        let end = start.checked_add(part.len()).filter(|&e| e <= self.msg.len())?;
+        let newlines = |b: &[u8]| b.iter().filter(|&&c| c == b'\n').count();
+        let first = newlines(&self.msg[..start]) + 1;
+        Some(first..=first + newlines(&self.msg[start..end]))
     }
 }
 
@@ -389,14 +583,10 @@ impl MimeHeaders {
                 "content-type" => {
                     let (main, params) = parse_params(&value);
                     h.content_type = main;
-                    for (k, v) in params {
-                        match k.as_str() {
-                            "boundary" => h.boundary = Some(v),
-                            "name" | "name*" | "name*0" | "name*0*" if name_param.is_none() => {
-                                name_param = Some(decode_rfc2231(&k, v))
-                            }
-                            _ => {}
-                        }
+                    h.boundary =
+                        extract_rfc2231_param(&params, "boundary").filter(|b| !b.is_empty());
+                    if name_param.is_none() {
+                        name_param = extract_rfc2231_param(&params, "name");
                     }
                 }
                 "content-transfer-encoding" => {
@@ -404,10 +594,8 @@ impl MimeHeaders {
                 }
                 "content-disposition" => {
                     let (_, params) = parse_params(&value);
-                    for (k, v) in params {
-                        if k.starts_with("filename") && h.filename.is_none() {
-                            h.filename = Some(decode_rfc2231(&k, v));
-                        }
+                    if h.filename.is_none() {
+                        h.filename = extract_rfc2231_param(&params, "filename");
                     }
                 }
                 _ => {}
@@ -430,15 +618,64 @@ impl MimeHeaders {
     }
 }
 
-/// `filename*=utf-8''conf%20ig.env` → `conf ig.env`.
-fn decode_rfc2231(key: &str, value: String) -> String {
-    if !key.ends_with('*') {
-        return value;
+/// Extracts a MIME parameter supporting plain (`filename=x`), RFC 2231 extended
+/// (`filename*=utf-8''x%20y`), and multi-segment continuations
+/// (`filename*0*=utf-8''a; filename*1*=b.zip` or `filename*0="a"; filename*1="b.zip"`).
+fn extract_rfc2231_param(params: &[(String, String)], base: &str) -> Option<String> {
+    let ext_key = format!("{base}*");
+    if let Some((_, v)) = params.iter().find(|(k, _)| k == &ext_key) {
+        return Some(decode_percent_value(strip_rfc2231_charset(v)));
     }
-    let encoded = match value.splitn(3, '\'').collect::<Vec<_>>().as_slice() {
-        [_, _, rest] => rest.to_string(),
+
+    let prefix = format!("{base}*");
+    let mut segments: Vec<(u32, bool, &str)> = Vec::new();
+    for (k, v) in params {
+        if let Some(rest) = k.strip_prefix(&prefix) {
+            let (digits, encoded) = match rest.strip_suffix('*') {
+                Some(d) => (d, true),
+                None => (rest, false),
+            };
+            if !digits.is_empty() {
+                if let Ok(idx) = digits.parse::<u32>() {
+                    segments.push((idx, encoded, v.as_str()));
+                }
+            }
+        }
+    }
+    if !segments.is_empty() {
+        segments.sort_by_key(|(idx, _, _)| *idx);
+        let mut out = String::new();
+        for (idx, encoded, val) in segments {
+            if encoded {
+                let raw = if idx == 0 {
+                    strip_rfc2231_charset(val)
+                } else {
+                    val
+                };
+                out.push_str(&decode_percent_value(raw));
+            } else {
+                out.push_str(val);
+            }
+        }
+        return Some(out);
+    }
+
+    params
+        .iter()
+        .find(|(k, _)| k == base)
+        .map(|(_, v)| v.clone())
+}
+
+fn strip_rfc2231_charset(value: &str) -> &str {
+    let mut parts = value.splitn(3, '\'');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(_), Some(rest)) => rest,
         _ => value,
-    };
+    }
+}
+
+/// Decodes `%XX` byte escapes into UTF-8 text (`my%20key.env` -> `my key.env`).
+fn decode_percent_value(encoded: &str) -> String {
     let bytes = encoded.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -489,6 +726,7 @@ fn header_fields(head: &[u8]) -> Vec<(String, String)> {
 }
 
 /// Splits `type/subtype; k=v; k2="v 2"` into the lowercased main value and params.
+/// Preserves leading/trailing whitespace inside quoted parameter values (e.g. boundaries).
 fn parse_params(value: &str) -> (String, Vec<(String, String)>) {
     let mut pieces: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -501,8 +739,14 @@ fn parse_params(value: &str) -> (String, Vec<(String, String)>) {
             continue;
         }
         match c {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                cur.push(c);
+                escaped = true;
+            }
+            '"' => {
+                cur.push(c);
+                in_quotes = !in_quotes;
+            }
             ';' if !in_quotes => pieces.push(std::mem::take(&mut cur)),
             _ => cur.push(c),
         }
@@ -512,8 +756,31 @@ fn parse_params(value: &str) -> (String, Vec<(String, String)>) {
     let main = iter.next().unwrap_or_default().trim().to_ascii_lowercase();
     let params = iter
         .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            let (k, raw_v) = p.split_once('=')?;
+            let key = k.trim().to_ascii_lowercase();
+            let raw_v = raw_v.trim();
+            let val = if let Some(inner) = raw_v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            {
+                let mut unescaped = String::with_capacity(inner.len());
+                let mut esc = false;
+                for ch in inner.chars() {
+                    if esc {
+                        unescaped.push(ch);
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else {
+                        unescaped.push(ch);
+                    }
+                }
+                if esc {
+                    unescaped.push('\\');
+                }
+                unescaped
+            } else {
+                raw_v.to_string()
+            };
+            Some((key, val))
         })
         .collect();
     (main, params)
@@ -535,7 +802,11 @@ fn split_header_body(entity: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// Returns the body parts between `--boundary` delimiter lines.
+/// Strips the RFC 2046 leading CRLF/LF belonging to each delimiter line.
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    if boundary.is_empty() {
+        return Vec::new();
+    }
     let delim = format!("--{boundary}");
     let delim = delim.as_bytes();
     let mut parts = Vec::new();
@@ -551,7 +822,8 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
             let rest = trim_ascii_ws(rest);
             if rest.is_empty() || rest == b"--" {
                 if let Some(s) = part_start {
-                    parts.push(&body[s..pos]);
+                    let part = trim_cr(strip_lf(&body[s..pos]));
+                    parts.push(part);
                 }
                 if rest == b"--" {
                     return parts;
@@ -699,7 +971,7 @@ mod tests {
     fn test_split_multipart() {
         let body = b"preamble\n--b\nA: 1\n\none\n--b\n\ntwo\n--b--\nepilogue\n";
         let parts = split_multipart(body, "b");
-        assert_eq!(parts, vec![&b"A: 1\n\none\n"[..], &b"\ntwo\n"[..]]);
+        assert_eq!(parts, vec![&b"A: 1\n\none"[..], &b"\ntwo"[..]]);
     }
 
     #[test]

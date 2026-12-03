@@ -1,6 +1,6 @@
 [package]
 name = "keyhound"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "High-speed secret, PII, and payment card scanner with in-memory archive support and interactive TUI"
 license = "MIT"
@@ -9,9 +9,10 @@ repository = "https://github.com/legitbizxyz/keyhound"
 homepage = "https://research.legitbiz.xyz"
 keywords = ["security", "secrets", "pii", "scanner", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["aur/", "assets/", "PUBLISHING.md", "keyhound-baseline.json", "keyhound-report.json"]
+exclude = ["aur/", "docs/", "assets/", "PUBLISHING.md", "keyhound-baseline.json", "keyhound-report.json"]
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 colored = "2"
@@ -25,6 +26,7 @@ serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 toml = "0.8"
+unicode-width = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

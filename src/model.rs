@@ -1,8 +1,12 @@
+use anyhow::Context;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -38,12 +42,18 @@ impl fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitInfo {
     pub sha: String,
     pub author: String,
     pub date: String,
+    /// As output shows it: values in it are hidden when redaction is on.
     pub subject: String,
+    /// The subject with nothing / with every value hidden, whatever `subject` shows.
+    #[serde(skip)]
+    pub raw_subject: String,
+    #[serde(skip)]
+    pub safe_subject: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
@@ -83,11 +93,30 @@ pub struct Finding {
     pub redacted_secret: String,
     #[serde(skip)]
     pub raw_secret: String,
+    /// True for file-level structural signature rules (PEM/PuTTY headers,
+    /// password exports, wallets, GCP service-account JSON) whose match is a
+    /// non-secret header rather than an inline token safe to line-redact.
+    #[serde(skip)]
+    pub signature_only: bool,
     pub line_preview: String,
+    /// The preview with nothing hidden (the TUI switches between the two).
+    #[serde(skip)]
+    pub raw_preview: String,
+    /// Everything a whole-file finding stands for (key body, export rows, wallet
+    /// JSON), in plaintext. Absent when values are redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// `content` regardless of redaction, for the TUI.
+    #[serde(skip)]
+    pub raw_content: Option<String>,
     pub entropy: f64,
     pub fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitInfo>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -101,13 +130,135 @@ pub struct ScanStats {
     pub bytes_scanned: u64,
     pub commits_scanned: usize,
     pub findings_count: usize,
+    /// Findings suppressed by an active baseline.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub baselined_count: usize,
+    /// Findings silenced by an inline marker such as `keyhound:ignore`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suppressed_count: usize,
+    /// Files and values skipped because the config allowlists them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub allowlisted_count: usize,
+    /// Content that may hold secrets but was not looked at (too large, unreadable).
+    /// Deliberate skips (binaries, default excludes, allowlists) are not listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscanned: Vec<Unscanned>,
     pub duration_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Unscanned {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub stats: ScanStats,
     pub findings: Vec<Finding>,
+}
+
+/// Lightweight snapshot of a finding discovered while a scan is still running.
+#[derive(Debug, Clone)]
+pub struct LiveFinding {
+    pub severity: Severity,
+    pub rule_id: String,
+    pub path: String,
+    pub line: usize,
+    pub preview: String,
+}
+
+const MAX_LIVE_FINDINGS: usize = 200;
+
+/// Lock-free (mostly) live progress counters updated by worker threads during a scan.
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    pub files_scanned: AtomicUsize,
+    pub files_skipped: AtomicUsize,
+    pub findings: AtomicUsize,
+    pub critical: AtomicUsize,
+    pub high: AtomicUsize,
+    pub medium: AtomicUsize,
+    pub low: AtomicUsize,
+    pub bytes_scanned: AtomicU64,
+    pub commits_scanned: AtomicUsize,
+    pub commits_total: AtomicUsize,
+    pub targets_done: AtomicUsize,
+    pub targets_total: AtomicUsize,
+    current_label: Mutex<String>,
+    recent_findings: Mutex<std::collections::VecDeque<LiveFinding>>,
+}
+
+impl ScanProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_current(&self, label: &str) {
+        // Non-blocking: never stall a scanner thread for UI display updates.
+        if let Ok(mut cur) = self.current_label.try_lock() {
+            cur.clear();
+            cur.push_str(label);
+        }
+    }
+
+    pub fn current(&self) -> String {
+        self.current_label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    /// Records newly discovered findings for live progress counters and the streaming results feed.
+    pub fn record_findings(&self, found: &[Finding]) {
+        if found.is_empty() {
+            return;
+        }
+        self.findings.fetch_add(found.len(), std::sync::atomic::Ordering::Relaxed);
+        let (mut crit, mut high, mut med, mut low) = (0usize, 0usize, 0usize, 0usize);
+        for f in found {
+            match f.severity {
+                Severity::Critical => crit += 1,
+                Severity::High => high += 1,
+                Severity::Medium => med += 1,
+                Severity::Low => low += 1,
+            }
+        }
+        if crit > 0 {
+            self.critical.fetch_add(crit, std::sync::atomic::Ordering::Relaxed);
+        }
+        if high > 0 {
+            self.high.fetch_add(high, std::sync::atomic::Ordering::Relaxed);
+        }
+        if med > 0 {
+            self.medium.fetch_add(med, std::sync::atomic::Ordering::Relaxed);
+        }
+        if low > 0 {
+            self.low.fetch_add(low, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok(mut recent) = self.recent_findings.lock() {
+            for f in found {
+                if recent.len() >= MAX_LIVE_FINDINGS {
+                    recent.pop_front();
+                }
+                recent.push_back(LiveFinding {
+                    severity: f.severity,
+                    rule_id: f.rule_id.clone(),
+                    path: f.path.clone(),
+                    line: f.line,
+                    preview: f.redacted_secret.clone(),
+                });
+            }
+        }
+    }
+
+    /// Returns up to `max` most recent findings (newest first).
+    pub fn recent_findings(&self, max: usize) -> Vec<LiveFinding> {
+        let Ok(recent) = self.recent_findings.lock() else {
+            return Vec::new();
+        };
+        recent.iter().rev().take(max).cloned().collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -123,20 +274,162 @@ fn serialize_sorted<S: serde::Serializer>(set: &HashSet<String>, s: S) -> Result
     serde::Serialize::serialize(&v, s)
 }
 
+fn without_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 impl Baseline {
+    /// Accepts a baseline, a keyhound JSON report, or a report that accepted
+    /// fingerprints were later saved into.
     pub fn from_report_json(raw: &str) -> anyhow::Result<Self> {
-        // Accepts either a ScanReport JSON or a plain Baseline JSON
-        if let Ok(report) = serde_json::from_str::<ScanReport>(raw) {
-            let fingerprints = report.findings.into_iter().map(|f| f.fingerprint).collect();
-            return Ok(Self { fingerprints });
+        let value: serde_json::Value = serde_json::from_str(without_bom(raw))?;
+        let listed = value.get("fingerprints").and_then(|v| v.as_array());
+        let found = value.get("findings").and_then(|v| v.as_array());
+        if listed.is_none() && found.is_none() {
+            anyhow::bail!("neither a keyhound baseline nor a keyhound JSON report");
         }
-        let baseline: Baseline = serde_json::from_str(raw)?;
-        Ok(baseline)
+        let mut fingerprints = HashSet::new();
+        for fp in listed.into_iter().flatten() {
+            let fp = fp.as_str().context("baseline fingerprints must be strings")?;
+            fingerprints.insert(fp.to_string());
+        }
+        for finding in found.into_iter().flatten() {
+            let fp = finding.get("fingerprint").and_then(|v| v.as_str());
+            fingerprints.insert(fp.context("report finding without a fingerprint")?.to_string());
+        }
+        Ok(Self { fingerprints })
+    }
+
+    /// Loads the baseline at `path`, or an empty one when the file does not exist.
+    pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read baseline {}", path.display()))
+            }
+        };
+        Self::from_report_json(&raw)
+            .with_context(|| format!("failed to parse baseline {}", path.display()))
     }
 
     pub fn contains(&self, fingerprint: &str) -> bool {
         self.fingerprints.contains(fingerprint)
     }
+
+    /// Saves the baseline atomically as sorted pretty JSON (`0600` on Unix for
+    /// newly created files, preserving existing permissions otherwise).
+    ///
+    /// Any other content of an existing file is kept: saving into a report that is
+    /// being used as a baseline leaves its findings in place. A file that is not a
+    /// baseline (merge conflict, wrong path) is an error, never overwritten.
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        let mut doc = match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                Self::from_report_json(&raw).with_context(|| {
+                    format!("refusing to overwrite {}: not a valid baseline", path.display())
+                })?;
+                serde_json::from_str(without_bom(&raw))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(e) => return Err(e.into()),
+        };
+        let mut rest = self.fingerprints.clone();
+        if let Some(findings) = doc.get_mut("findings").and_then(|v| v.as_array_mut()) {
+            findings.retain(|f| {
+                let fp = f.get("fingerprint").and_then(|v| v.as_str()).unwrap_or_default();
+                let keep = self.fingerprints.contains(fp);
+                rest.remove(fp);
+                keep
+            });
+        }
+        let own = Baseline { fingerprints: rest };
+        doc["fingerprints"] = serde_json::to_value(&own)?["fingerprints"].take();
+        let mut json = serde_json::to_string_pretty(&doc)?;
+        json.push('\n');
+        write_file_atomic(path, json.as_bytes())
+    }
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolves `path` through existing or dangling symlinks so atomic writes update
+/// the symlink's target instead of replacing the link itself.
+fn resolve_symlink_target(path: &Path) -> std::path::PathBuf {
+    use std::fs;
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..32 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Ok(target) = fs::read_link(&cur) else {
+                    break;
+                };
+                cur = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    return canon;
+                }
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Writes `data` to a `0600` temp file beside `path`, syncs it, copies any
+/// pre-existing permissions from `path`, and renames it atomically into place.
+///
+/// A symlink is followed first: renaming over it would replace the link and leave
+/// the file it points to unchanged.
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    use std::fs;
+    use std::io::Write;
+    let resolved = resolve_symlink_target(path);
+    let path = resolved.as_path();
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{name}.keyhound-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let result = (|| -> anyhow::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        if let Ok(meta) = fs::metadata(path) {
+            fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Computes a stable SHA-256 fingerprint for deduplication and baselining.
@@ -153,6 +446,16 @@ pub fn compute_fingerprint(rule_id: &str, path: &str, secret: &str) -> String {
     hasher.update(path.as_bytes());
     hasher.update(b":");
     hasher.update(secret.as_bytes());
+    hex16(&hasher.finalize())
+}
+
+/// Short digest of a whole-file finding's content, ignoring whitespace so line
+/// endings and indentation do not matter.
+pub(crate) fn content_digest(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    for part in content.split_ascii_whitespace() {
+        hasher.update(part.as_bytes());
+    }
     hex16(&hasher.finalize())
 }
 
@@ -232,10 +535,13 @@ pub fn redact_secret(secret: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
-/// Redacts a seed phrase down to its first and last word.
+/// Redacts a seed phrase down to its first and last word, ignoring list
+/// numbering, quotes and punctuation between words.
 pub fn redact_seed_phrase(phrase: &str) -> String {
-    let mut words = phrase.split_ascii_whitespace();
-    match (words.next(), words.last()) {
+    let mut words = phrase
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty());
+    match (words.next(), words.next_back()) {
         (Some(first), Some(last)) => format!("{first} **** {last}"),
         _ => "****".to_string(),
     }
@@ -256,43 +562,17 @@ pub fn redact_sensitive(value: &str, category: RuleCategory) -> String {
     }
 }
 
-/// Produces a bounded single-line preview with the matched value optionally redacted.
-/// `replacements` lists every `(raw, redacted)` pair found on the line so that one
-/// finding's preview never leaks another finding's unredacted value. The preview
-/// is windowed around `secret` so matches deep inside long lines stay visible.
-pub fn make_line_preview(line: &str, secret: &str, replacements: &[(&str, &str)]) -> String {
-    const MAX_LEN: usize = 160;
-    let trimmed = line.trim();
-
-    // Window the raw line around the match first (in chars), then redact.
-    let chars: Vec<char> = trimmed.chars().collect();
-    let (window, prefix_cut, suffix_cut) = if chars.len() > MAX_LEN {
-        let byte_pos = trimmed.find(secret).unwrap_or(0);
-        let char_pos = trimmed[..byte_pos].chars().count();
-        let secret_chars = secret.chars().count();
-        let ctx = MAX_LEN.saturating_sub(secret_chars) / 2;
-        let start = char_pos.saturating_sub(ctx);
-        let end = (char_pos + secret_chars + ctx).min(chars.len()).max(start);
-        let w: String = chars[start..end].iter().collect();
-        (w, start > 0, end < chars.len())
-    } else {
-        (trimmed.to_string(), false, false)
-    };
-
-    let mut rendered = window;
-    // Replace longest values first so overlapping matches redact fully.
-    let mut reps: Vec<&(&str, &str)> = replacements.iter().filter(|(r, _)| !r.is_empty()).collect();
-    reps.sort_by_key(|(r, _)| std::cmp::Reverse(r.len()));
-    for (raw, red) in reps {
-        rendered = rendered.replace(raw, red);
+/// Masks an email address, keeping the first character and the domain. The last
+/// four characters alone (`****.com`) are the same for almost every address, which
+/// makes findings indistinguishable and their unkeyed fingerprints collide.
+pub fn redact_email(value: &str) -> String {
+    match value.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+            let first: String = local.chars().take(1).collect();
+            format!("{first}****@{domain}")
+        }
+        _ => redact_sensitive(value, RuleCategory::Pii),
     }
-    if prefix_cut {
-        rendered.insert_str(0, "...");
-    }
-    if suffix_cut {
-        rendered.push_str("...");
-    }
-    rendered
 }
 
 #[cfg(test)]
@@ -341,11 +621,8 @@ mod tests {
     }
 
     #[test]
-    fn test_preview_redacts_all_and_windows_long_lines() {
-        let p = make_line_preview("a=SECRETONE b=SECRETTWO", "SECRETONE", &[("SECRETONE", "S1**"), ("SECRETTWO", "S2**")]);
-        assert_eq!(p, "a=S1** b=S2**");
-        let long = format!("{}TOKEN123{}", "x".repeat(1000), "y".repeat(1000));
-        let p = make_line_preview(&long, "TOKEN123", &[("TOKEN123", "TO**")]);
-        assert!(p.contains("TO**") && p.starts_with("...") && p.ends_with("..."));
+    fn test_redact_email_keeps_findings_distinguishable() {
+        assert_eq!(redact_email("jane.doe@acme.com"), "j****@acme.com");
+        assert_ne!(redact_email("a@x.com"), redact_email("a@y.com"));
     }
 }

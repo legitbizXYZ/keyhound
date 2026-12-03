@@ -11,6 +11,7 @@ pub enum ValidatorKind {
     Phone,
     Bip39Mnemonic,
     Base32Secret,
+    AwsKeyId,
 }
 
 pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
@@ -23,7 +24,14 @@ pub fn validate(kind: ValidatorKind, candidate: &str) -> bool {
         ValidatorKind::Phone => validate_phone(candidate),
         ValidatorKind::Bip39Mnemonic => validate_bip39(candidate),
         ValidatorKind::Base32Secret => validate_base32(candidate),
+        ValidatorKind::AwsKeyId => validate_aws_key_id(candidate),
     }
+}
+
+/// 3.6% of AWS key ids contain no digit, so a digit cannot be required in general.
+/// `ASIA` is also a word, though: `ASIAPACIFICNORTHEAST` is 20 capital letters.
+pub fn validate_aws_key_id(raw: &str) -> bool {
+    !raw.starts_with("ASIA") || raw.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// RFC 4648 base32 (A-Z, 2-7, case-insensitive, optional trailing `=` padding) with
@@ -255,7 +263,10 @@ pub fn validate_phone(raw: &str) -> bool {
     if digits.bytes().all(|b| b == digits.as_bytes()[0]) {
         return false;
     }
-    if digits.contains("1234567") || digits.contains("0000000") || digits.contains("55501") {
+    let is_fictional_555 = digits.starts_with("55501")
+        || (digits.len() == 10 && &digits[3..8] == "55501")
+        || (digits.len() == 11 && digits.starts_with('1') && &digits[4..9] == "55501");
+    if digits.contains("1234567") || digits.contains("0000000") || is_fictional_555 {
         return false;
     }
     true
@@ -275,8 +286,12 @@ pub fn validate_bip39(candidate: &str) -> bool {
 }
 
 fn bip39_index(word: &str) -> Option<u16> {
+    if !(3..=8).contains(&word.len()) {
+        return None;
+    }
+    let lower = word.to_ascii_lowercase();
     crate::wordlists::bip39_english::BIP39
-        .binary_search(&word)
+        .binary_search(&lower.as_str())
         .ok()
         .map(|i| i as u16)
 }
@@ -307,14 +322,15 @@ fn bip39_checksum_ok(idxs: &[u16]) -> bool {
     (bytes[ent_bits / 8] & mask) == (hash[0] & mask)
 }
 
-/// Finds valid BIP-39 mnemonics inside a run of space-separated words, returning
-/// non-overlapping byte spans `(start, end)` into `run`, trying windows of
-/// 24, 21, 18, 15, then 12 words at each start.
+/// Finds valid BIP-39 mnemonics inside a run of words (separated by whitespace,
+/// punctuation or list numbering), returning non-overlapping byte spans
+/// `(start, end)` into `run`, trying windows of 24, 21, 18, 15, then 12 words at
+/// each start.
 pub fn find_bip39(run: &str) -> Vec<(usize, usize)> {
     let mut words: Vec<(usize, usize, Option<u16>)> = Vec::new();
     let mut start = None;
     for (i, c) in run.char_indices().chain(std::iter::once((run.len(), ' '))) {
-        if c.is_ascii_whitespace() {
+        if !c.is_ascii_alphabetic() {
             if let Some(s) = start.take() {
                 words.push((s, i, bip39_index(&run[s..i])));
             }
@@ -322,6 +338,10 @@ pub fn find_bip39(run: &str) -> Vec<(usize, usize)> {
             start = Some(i);
         }
     }
+
+    // Outside the plain lowercase layout the prefilter also matches keyword and
+    // boolean lists, so a window must look like random words there.
+    let plain = run.bytes().all(|b| b.is_ascii_lowercase() || b == b' ');
 
     // Every valid window (longest per start). Checksums collide by chance (1 in
     // 2^CS per window), so a stray in-wordlist word next to a real phrase can form
@@ -334,7 +354,13 @@ pub fn find_bip39(run: &str) -> Vec<(usize, usize)> {
                 continue;
             }
             let idxs: Option<Vec<u16>> = words[i..i + len].iter().map(|w| w.2).collect();
-            if idxs.is_some_and(|v| bip39_checksum_ok(&v)) {
+            if idxs.is_some_and(|v| {
+                // Strictly ascending words are the wordlist itself (chance for a
+                // real 12-word phrase: 1 in 12!).
+                let sorted = v.windows(2).all(|p| p[0] < p[1]);
+                let distinct = v.iter().collect::<std::collections::HashSet<_>>().len();
+                !sorted && distinct >= if plain { 2 } else { len / 2 } && bip39_checksum_ok(&v)
+            }) {
                 let (s, e) = (words[i].0, words[i + len - 1].1);
                 match spans.last_mut() {
                     Some(last) if s < last.1 => last.1 = last.1.max(e),
