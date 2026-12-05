@@ -38,7 +38,7 @@
 Run `keyhound` with no arguments to drop straight into its **interactive TUI**, pick high-value directories (`~/.ssh`, `~/.aws`, `~/.config`, `/etc`, `~/Downloads`, …), watch live progress and streaming findings roll in, and triage, baseline, or redact in place. **One binary. Zero network calls. Zero telemetry.**
 
 <p align="center">
-  <img src="assets/demo.gif" alt="keyhound scanning a working tree, git history, and gating CI with a baseline" width="900" />
+  <img src="https://raw.githubusercontent.com/legitbizXYZ/keyhound/main/assets/demo.gif" alt="keyhound scanning a working tree, git history, and gating CI with a baseline" width="900" />
 </p>
 
 ## Why `keyhound`?
@@ -127,7 +127,7 @@ Run bare **`keyhound`** (or pass `-i` to any `scan` / `git` command) to enter th
 - **Live Two-Pane Active Scan View:** The moment a scan starts, the left pane tracks your active targets and real-time `CRIT / HIGH / MED / LOW` totals while the **second pane** displays a live progress bar, throughput counters, active file path, and **live streaming results** as findings are discovered—then drops seamlessly into full triage.
 
 <p align="center">
-  <img src="assets/tui.gif" alt="keyhound TUI: filtering by category and severity, searching, ignoring a finding, saving a baseline" width="900" />
+  <img src="https://raw.githubusercontent.com/legitbizXYZ/keyhound/main/assets/tui.gif" alt="keyhound TUI: filtering by category and severity, searching, ignoring a finding, saving a baseline" width="900" />
 </p>
 
 | Key | Action |

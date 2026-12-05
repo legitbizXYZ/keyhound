@@ -2,10 +2,11 @@
 name = "keyhound"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 description = "High-speed secret, PII, and payment card scanner with in-memory archive support and interactive TUI"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/legitbizxyz/keyhound"
+repository = "https://github.com/legitbizXYZ/keyhound"
 homepage = "https://research.legitbiz.xyz"
 keywords = ["security", "secrets", "pii", "scanner", "tui"]
 categories = ["command-line-utilities", "development-tools"]

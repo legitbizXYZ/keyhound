@@ -376,7 +376,7 @@ fn secret_rule(
 }
 
 /// Like [`secret_rule`] but matched against the whole (whitespace-normalized) buffer.
-pub fn secret_rule_wb(
+fn secret_rule_wb(
     id: &str,
     description: &str,
     severity: Severity,
