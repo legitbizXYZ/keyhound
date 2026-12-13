@@ -114,7 +114,7 @@ keyhound git . --since "90 days ago"                  # recent history window
 keyhound git . --rev main..feature                    # changes introduced by a branch
 ```
 
-Every git finding carries its commit SHA, author, date, and subject so you know **which** key to rotate and **when** it leaked. Commit messages and UTF-16 files are scanned automatically, and repository git config tricks (`log.showRoot`, `diff.relative`, `.gitattributes` `-diff`/`binary`) cannot blind the scanner.
+Every git finding carries its commit SHA, author, date, and subject so you know **which** key to rotate and **when** it leaked. Commit messages and UTF-16 files (common in Windows/PowerShell `.ps1`, `.reg`, `.config`, and `.env` exports, whose NUL bytes cause `git diff` to mark them binary and blind diff-based scanners) are scanned automatically, and repository git config tricks (`log.showRoot`, `diff.relative`, `.gitattributes` `-diff`/`binary`) cannot blind the scanner.
 
 > **Plaintext by default, transparent about gaps:** `keyhound` shows matched values in full—and for whole-file secrets (private keys, password-manager exports, crypto wallets, service-account JSON), displays the full contents. Pass `--redact` to mask all output. Unreadable files, oversized text files (`--max-file-size`), and encrypted/corrupt archives are explicitly listed under **not scanned** (`stats.unscanned`), never quietly counted as clean.
 
