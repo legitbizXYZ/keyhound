@@ -252,10 +252,11 @@ Requires **Rust 1.88+**. Because `keyhound` is distributed strictly as source co
 git clone https://github.com/legitbizXYZ/keyhound.git
 cd keyhound && cargo install --path .
 
-# Or install directly via git / crates.io / AUR
+# Or install directly via git / crates.io / AUR / BlackArch
 cargo install --git https://github.com/legitbizXYZ/keyhound
 cargo install keyhound
-yay -S keyhound                                       # Arch Linux (PKGBUILD in aur/)
+yay -S keyhound                                       # Arch Linux (AUR)
+sudo pacman -S keyhound                               # BlackArch Linux
 ```
 
 To compile without installing globally:
@@ -330,6 +331,19 @@ Found a vulnerability or bug in `keyhound` itself? Report it privately to **`res
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## More from [`legit{biz} —research`](https://research.legitbiz.xyz)
+
+| Tool | What it does | Install |
+| :--- | :--- | :--- |
+| **[doxxx](https://github.com/legitbizXYZ/doxxx)** | Local-first username, email & phone OSINT CLI + MCP server (3,158 modules, 5-hop pivots) | `uv tool install doxxx` · `brew install legitbizXYZ/tap/doxxx` · `yay -S doxxx` |
+| **[govint](https://github.com/legitbizXYZ/govint)** | Public-records OSINT across 20 US databases into one entity graph & sourced dossier | `uv tool install govint` · `brew install legitbizXYZ/tap/govint` · `yay -S govint` |
+| **[unredact.tools](https://github.com/legitbizXYZ/unredact.tools)** | Inspect & scrub leaking metadata, failed PDF redactions, hidden layers & tracking dots | `uv tool install unredact-tools` · `brew install legitbizXYZ/tap/unredact-tools` · `yay -S unredact-tools` |
+| **[bettertui](https://github.com/legitbizXYZ/bettertui)** | Textual TUI & local web dashboard driving `bettercap` over its REST/WebSocket API | `uv tool install bettercaptui` · `brew install legitbizXYZ/tap/bettertui` · `yay -S bettertui` |
+| **[amass-wizard](https://github.com/legitbizXYZ/amass-wizard)** | Interactive OWASP Amass v5 configurator with key import & parallel 22-API validation | `brew install legitbizXYZ/tap/amass-wizard` · `yay -S amass-wizard` |
+| **[hydra-onion](https://github.com/legitbizXYZ/hydra-onion)** | Hardened loopback-only Tor v3 onion service wrapper with x25519 client auth | `git clone https://github.com/legitbizXYZ/hydra-onion` |
 
 ---
 
