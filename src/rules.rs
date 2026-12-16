@@ -51,8 +51,8 @@ pub struct RuleEngine {
     pub regex_set: RegexSet,
     /// `regex_set` index `i` is rule `per_line_indices[i]`.
     pub per_line_indices: Vec<usize>,
-    /// Generic `ScanMode::PerLine` rules, run on their own: their broad patterns
-    /// would more than double the cost of the whole `regex_set`.
+    /// Generic `ScanMode::PerLine` rules and the loose password rule, run on their
+    /// own: their broad patterns would slow down the whole `regex_set`.
     pub solo_indices: Vec<usize>,
     pub rules: Vec<CompiledRule>,
     /// True when at least one rule uses `ScanMode::WholeBuffer`.
@@ -217,16 +217,19 @@ impl RuleEngine {
             rules.push(CompiledRule { spec, regex });
         }
 
+        // Broad patterns (generic rules, the loose password guess) run on their own: in
+        // the set they overflow its lazy-DFA cache and slow every line down 50-100x.
+        let solo = |r: &CompiledRule| r.spec.is_generic || r.spec.id == LOOSE_PASSWORD_RULE_ID;
         let per_line_indices: Vec<usize> = rules
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.spec.scan_mode == ScanMode::PerLine && !r.spec.is_generic)
+            .filter(|(_, r)| r.spec.scan_mode == ScanMode::PerLine && !solo(r))
             .map(|(i, _)| i)
             .collect();
         let solo_indices: Vec<usize> = rules
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.spec.scan_mode == ScanMode::PerLine && r.spec.is_generic)
+            .filter(|(_, r)| r.spec.scan_mode == ScanMode::PerLine && solo(r))
             .map(|(i, _)| i)
             .collect();
         let per_line_patterns: Vec<&str> = per_line_indices
@@ -235,6 +238,10 @@ impl RuleEngine {
             .collect();
         let regex_set = RegexSetBuilder::new(&per_line_patterns)
             .size_limit(32 * 1024 * 1024)
+            // The set's lazy DFA cache. At the 2 MiB default, one or two more complex
+            // rules overflow it and every scan falls back to a ~50x slower engine.
+            // Memory is only used as the DFA actually grows.
+            .dfa_size_limit(8 * 1024 * 1024)
             .build()
             .context("failed to compile per-line RegexSet")?;
 
@@ -1007,6 +1014,73 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
             Some(4.0),
             Some(3),
         ),
+        // --- Web-Root, Config & CLI Credential Patterns ---
+        secret_rule(
+            "http-basic-auth-header",
+            "Hardcoded HTTP Basic Auth Header",
+            Severity::High,
+            r#"(?i)authorization["']?\s*[:=]\s*["']?Basic\s+([A-Za-z0-9+/]{8,}={0,2})["']?"#,
+            Some(2.5),
+            Some(2),
+        ),
+        secret_rule(
+            "php-define-credential",
+            "PHP define() Hardcoded Credential",
+            Severity::High,
+            r#"(?i)\bdefine\s*\(\s*["'][A-Z0-9_]*(?:PASS(?:WORD|WD)?|SECRET(?:_?KEY)?|AUTH_?KEY|API_?KEY|TOKEN)["']\s*,\s*["']([^"'\r\n]{6,120})["']\s*\)"#,
+            Some(2.5),
+            Some(2),
+        ),
+        secret_rule(
+            "connection-string-password",
+            "Connection String Password (ODBC / ADO.NET / JDBC)",
+            Severity::High,
+            // ODBC / ADO.NET `Server=...;Pwd=...`, or a JDBC URL carrying the password
+            // as a `;password=` property (SQL Server, jTDS) or a `?`/`&` query parameter
+            // (MySQL, PostgreSQL), where `&` ends the value. One shared `[^\r\n]*?`: a
+            // second unbounded loop pushes the per-line `RegexSet` past its lazy-DFA
+            // cache and makes every scan ~50x slower (see `hostile_inputs_*`).
+            r#"(?i)\b(?:(?:server|data\s+source|host)\s*=\s*[^;\r\n]+;|jdbc:[a-z0-9:]+://[^;?\s]*[;?])[^\r\n]*?\b(?:pwd|password)\s*=\s*["']?([^;&'"\r\n\s]{6,120})["']?"#,
+            Some(2.5),
+            Some(2),
+        ),
+        secret_rule(
+            "cli-inline-password",
+            "CLI Command with Inline Password",
+            Severity::High,
+            concat!(
+                r#"(?i)(?:\bsshpass\s+(?-i:-p)\s*["']?([^\s"'|;&]{6,120})["']?"#,
+                r#"|\b(?:mysql|mariadb|mysqldump)\b[^\r\n]*?(?:--password=["']?|(?:\s)(?-i:-p)["']?)([^\s"'|;&\-][^\s"'|;&]{5,119})["']?"#,
+                r#"|\bcurl\b[^\r\n]*?\s(?:-u\s*|--user(?:=|\s+))["']?[A-Za-z0-9._\-@]+:([^\s"'|;&]{6,120})["']?"#,
+                r#"|\bwget\b[^\r\n]*?--(?:http-|ftp-)?password=["']?([^\s"'|;&]{6,120})["']?"#,
+                r#"|\b(?:PGPASSWORD|MYSQL_PWD)=["']?([^\s"'|;&]{6,120})["']?)"#,
+            ),
+            Some(2.5),
+            Some(2),
+        ),
+        secret_rule(
+            "xml-config-password",
+            "XML Config Hardcoded Password",
+            Severity::High,
+            concat!(
+                r#"(?i)(?:<(?:pass(?:word|wd)|db_?pass(?:word)?|secret|api_?key)>([^<\r\n\s]{6,120})</(?:pass(?:word|wd)|db_?pass(?:word)?|secret|api_?key)>"#,
+                r#"|<add\s+[^>]*\bkey\s*=\s*["'][^"']*(?:pass(?:word|wd)|secret|api_?key|token)[^"']*["'][^>]*\bvalue\s*=\s*["']([^"'\r\n]{6,120})["']"#,
+                r#"|<user\s+[^>]*\bpassword\s*=\s*["']([^"'\r\n]{6,120})["'])"#,
+            ),
+            Some(2.5),
+            Some(2),
+        ),
+        secret_rule(
+            "htpasswd-entry",
+            "Apache/Nginx .htpasswd Credential Hash",
+            Severity::High,
+            // MD5-apr1, bcrypt, SHA-256/512-crypt, yescrypt, {SHA}/{SSHA}, and nginx's
+            // `{PLAIN}` (a plaintext password). Anchored, so `/etc/shadow` lines with
+            // their trailing fields do not match.
+            r"^[A-Za-z0-9._\-]{1,64}:((?:\$apr1\$|\$2[aby]\$[0-9]{2}\$|\$[56y]\$|\{SSHA?\})[A-Za-z0-9./+=$]{20,}|\{PLAIN\}\S{4,})\s*$",
+            Some(3.0),
+            Some(2),
+        ),
     ];
 
     // Generic High-Entropy Secret Assignment
@@ -1032,6 +1106,105 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
     });
 
     rules
+}
+
+/// Id of the rule [`loose_password_rule`] builds.
+pub const LOOSE_PASSWORD_RULE_ID: &str = "loose-password-assignment";
+
+/// Relaxed `grep -rni password`-style rule for catching short or low-entropy
+/// human-chosen passwords in web roots, INI/conf/properties files, and legacy configs.
+/// Enabled via `--loose-passwords`. It only reports what no other rule does.
+pub fn loose_password_rule() -> RuleSpec {
+    RuleSpec {
+        id: LOOSE_PASSWORD_RULE_ID.into(),
+        category: RuleCategory::Secret,
+        description: "Hardcoded Password / Credential Assignment (loose grep-style)".into(),
+        severity: Severity::Low,
+        // The key ends in `password` / `passwd` / `secret` / `api_key` / `auth_token`
+        // with any prefix (`DB_PASSWORD`, `dbPassword`, `$dbpasswd`), or is a bare
+        // `pass` / `pwd`, alone or after a separator (`db_pass`, `mail-pass`), so that
+        // `bypass` and `compass` are not keys. An unquoted value must end there: in
+        // `password = os.getenv("X")` the value is code, not `os.getenv`.
+        pattern: concat!(
+            r#"(?i)(?:\b[A-Za-z0-9_.\-]*(?:passw(?:or)?d|secret(?:[_.\-]?key)?|api[_.\-]?key|auth[_.\-]?token)"#,
+            r#"|\b(?:[A-Za-z0-9]+[_.\-])*(?:pass|pwd))"#,
+            r#"["']?\s*[:=]\s*(?:["']([^"'\r\n]{4,120})["']|([^\s"'#;,<>()\[\]{}]{4,120})(?:[\s;,#]|$))"#,
+        )
+        .into(),
+        secret_group: 1,
+        min_entropy: Some(1.8),
+        is_generic: false,
+        min_char_classes: None,
+        validator: None,
+        scan_mode: ScanMode::PerLine,
+        preview_match_only: false,
+    }
+}
+
+/// Id prefix of the rules [`keyword_rules`] builds.
+pub const KEYWORD_RULE_PREFIX: &str = "keyword-";
+
+/// Description prefix of the rules [`keyword_rules`] builds.
+const KEYWORD_DESCRIPTION_PREFIX: &str = "Keyword match: ";
+
+/// True for a rule built by [`keyword_rules`]: its match is the user's search term,
+/// not a value found in the text. Config rules may use `keyword-*` ids as well (their
+/// values must stay hidden), so the generated description is part of the check.
+pub fn is_keyword_rule(id: &str, description: &str) -> bool {
+    id.starts_with(KEYWORD_RULE_PREFIX) && description.starts_with(KEYWORD_DESCRIPTION_PREFIX)
+}
+
+/// Builds ad-hoc case-insensitive keyword-hunting rules (like `grep -rni <term>`),
+/// integrated with keyhound's parallel walker, archives, mailboxes, git history, and TUI.
+/// Enabled via `-k` / `--keyword`.
+pub fn keyword_rules(keywords: &[String]) -> Vec<RuleSpec> {
+    let mut out = Vec::new();
+    let mut terms = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for raw in keywords {
+        let term = raw.trim();
+        // Matching ignores case, so `Пароль` and `пароль` are one hunt.
+        if term.is_empty() || !terms.insert(term.to_lowercase()) {
+            continue;
+        }
+        let mut slug = String::new();
+        for c in term.chars() {
+            let c = if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' };
+            if c != '-' || !slug.ends_with('-') {
+                slug.push(c);
+            }
+        }
+        let slug = slug.trim_matches('-');
+        let base = if slug.is_empty() {
+            format!("{KEYWORD_RULE_PREFIX}{}", out.len() + 1)
+        } else {
+            format!("{KEYWORD_RULE_PREFIX}{slug}")
+        };
+        // Different terms can share a slug (`api key`, `api-key`, or `1` and the
+        // fallback for a non-ASCII term), and rule ids must be unique.
+        let mut id = base.clone();
+        let mut n = 2;
+        while !ids.insert(id.clone()) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        let escaped = regex::escape(term);
+        out.push(RuleSpec {
+            id,
+            category: RuleCategory::Secret,
+            description: format!("{KEYWORD_DESCRIPTION_PREFIX}'{term}' (case-insensitive)"),
+            severity: Severity::Low,
+            pattern: format!(r"(?i)({escaped})"),
+            secret_group: 1,
+            min_entropy: None,
+            is_generic: false,
+            min_char_classes: None,
+            validator: None,
+            scan_mode: ScanMode::PerLine,
+            preview_match_only: false,
+        });
+    }
+    out
 }
 
 /// PII and Financial/Payment Card rules (enabled via `--pii` or `--only-pii`).
@@ -1319,5 +1492,248 @@ mod tests {
     fn test_duplicate_rule_id_rejected() {
         let dup = builtin_secret_rules().remove(0);
         assert!(RuleEngine::build(true, vec![dup]).is_err());
+    }
+
+    #[test]
+    fn test_web_root_config_and_cli_credential_rules() {
+        let engine = RuleEngine::build(false, vec![]).unwrap();
+
+        // PHP define() (WordPress wp-config.php style)
+        assert_eq!(
+            ids_for(&engine, "define('DB_PASSWORD', 'W0rdPr3ss!9');"),
+            vec!["php-define-credential"]
+        );
+        assert!(ids_for(&engine, "define('DB_PASSWORD', 'changeme');").is_empty());
+
+        // HTTP Basic Auth header
+        assert_eq!(
+            ids_for(&engine, "Authorization: Basic YWRtaW46UzNjcjN0UGFzcw=="),
+            vec!["http-basic-auth-header"]
+        );
+
+        // ODBC / ADO.NET / JDBC semicolon connection string
+        assert_eq!(
+            ids_for(&engine, "Server=db.prod.local;Database=app;Uid=sa;Pwd=Str0ng!Pass;"),
+            vec!["connection-string-password"]
+        );
+
+        // CLI inline passwords (sshpass, mysql -p, curl -u, wget, PGPASSWORD)
+        assert_eq!(
+            ids_for(&engine, "sshpass -p 'R00tPass!9' ssh deploy@prod"),
+            vec!["cli-inline-password"]
+        );
+        assert_eq!(
+            ids_for(&engine, "mysql -u root -pMySql99! appdb"),
+            vec!["cli-inline-password"]
+        );
+        // Interactive `mysql -u root -p appdb` (space after -p) must NOT trigger
+        assert!(ids_for(&engine, "mysql -u root -p appdb").is_empty());
+        assert_eq!(
+            ids_for(&engine, "curl -u admin:S3cr3tPass https://api.internal"),
+            vec!["cli-inline-password"]
+        );
+        assert_eq!(
+            ids_for(&engine, "PGPASSWORD=PgProd99! psql -h db -U postgres"),
+            vec!["cli-inline-password"]
+        );
+
+        // XML config passwords (Maven, ASP.NET web.config, Tomcat)
+        assert_eq!(
+            ids_for(&engine, "<password>MvnPass99!</password>"),
+            vec!["xml-config-password"]
+        );
+        assert_eq!(
+            ids_for(&engine, r#"<add key="DbPassword" value="ProdPass99!" />"#),
+            vec!["xml-config-password"]
+        );
+        assert_eq!(
+            ids_for(&engine, r#"<user username="admin" password="Tomcat99!" roles="manager"/>"#),
+            vec!["xml-config-password"]
+        );
+        // HTML form inputs must NOT false-positive
+        assert!(ids_for(&engine, r#"<input type="password" value="Submit99!" />"#).is_empty());
+
+        // .htpasswd entry
+        assert_eq!(
+            ids_for(&engine, "admin:$apr1$9Cv/OMGj$ZomWQzuQbL.3TRZXebaJP0"),
+            vec!["htpasswd-entry"]
+        );
+    }
+
+    #[test]
+    fn test_loose_passwords_and_keyword_rules() {
+        let engine = RuleEngine::build_with_options(
+            RuleBuildOptions {
+                include_secrets: false,
+                include_pii: false,
+                include_generic: false,
+            },
+            vec![loose_password_rule()],
+        )
+        .unwrap();
+        assert_eq!(
+            ids_for(&engine, "password = summer2024"),
+            vec!["loose-password-assignment"]
+        );
+        assert_eq!(
+            ids_for(&engine, r#"db_pass: "hunter2""#),
+            vec!["loose-password-assignment"]
+        );
+        assert!(ids_for(&engine, "password = changeme").is_empty());
+
+        let kw_engine = RuleEngine::build_with_options(
+            RuleBuildOptions {
+                include_secrets: false,
+                include_pii: false,
+                include_generic: false,
+            },
+            keyword_rules(&["password".into(), "changeme".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            ids_for(&kw_engine, "DB_PASSWORD = secret"),
+            vec!["keyword-password"]
+        );
+        // Explicit keyword hunt must still match placeholder words when asked for them
+        assert_eq!(
+            ids_for(&kw_engine, "default = changeme"),
+            vec!["keyword-changeme"]
+        );
+    }
+
+    #[test]
+    fn test_htpasswd_sha_crypt_ssha_and_plain_entries() {
+        let engine = RuleEngine::build(false, vec![]).unwrap();
+        for line in [
+            "deploy:$6$rounds=5000$Zk3pQ9xV$Wq8Xr2LmN4bT7yU1iO3pA5sD6fG8hJ9kL0zX2cV4bN6mQ8wE1rT3",
+            "ops:$5$Zk3pQ9xV$Wq8Xr2LmN4bT7yU1iO3pA5sD6fG8hJ9kL0zX2cV",
+            "ci:$y$j9T$Zk3pQ9xVWq8Xr2LmN4bT7$yU1iO3pA5sD6fG8hJ9kL0zX2cV4bN6mQ8wE1rT3",
+            "web:{SSHA}W6ph5Mm5Pz8GgiULbPgzG37mj9gx3Rk2",
+            "admin:{PLAIN}Hunter2pass!",
+        ] {
+            assert_eq!(ids_for(&engine, line), vec!["htpasswd-entry"], "{line}");
+        }
+        // `/etc/shadow` lines carry more fields after the hash.
+        let shadow = "root:$6$Zk3pQ9xV$Wq8Xr2LmN4bT7yU1iO3pA5sD6fG8hJ9kL0:19000:0:99999:7:::";
+        assert!(ids_for(&engine, shadow).is_empty());
+    }
+
+    fn only(extra: Vec<RuleSpec>) -> RuleEngine {
+        RuleEngine::build_with_options(
+            RuleBuildOptions {
+                include_secrets: false,
+                include_pii: false,
+                include_generic: false,
+            },
+            extra,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_keyword_terms_that_slugify_alike_get_distinct_rule_ids() {
+        for terms in [
+            vec!["api key", "api-key", "api_key"],
+            vec!["пароль", "密码", "1", "keyword-1"],
+        ] {
+            let terms: Vec<String> = terms.into_iter().map(String::from).collect();
+            let rules = keyword_rules(&terms);
+            assert_eq!(rules.len(), terms.len(), "{terms:?}");
+            RuleEngine::build(false, rules).unwrap_or_else(|e| panic!("{terms:?}: {e:#}"));
+        }
+        // The same term in another case is one hunt (matching is case-insensitive).
+        assert_eq!(keyword_rules(&["Пароль".into(), "пароль".into()]).len(), 1);
+    }
+
+    #[test]
+    fn test_jdbc_urls_with_a_password_are_detected() {
+        let engine = RuleEngine::build(false, vec![]).unwrap();
+        for (line, secret) in [
+            (
+                "jdbc.url=jdbc:sqlserver://db.prod:1433;databaseName=app;user=sa;password=Str0ngPass99",
+                "Str0ngPass99",
+            ),
+            ("url = jdbc:jtds:sqlserver://db:1433/app;user=sa;password=Str0ngPass98", "Str0ngPass98"),
+            (
+                "spring.datasource.url=jdbc:mysql://db:3306/app?user=root&password=MyS3cret!&useSSL=false",
+                "MyS3cret!",
+            ),
+        ] {
+            let cfg = crate::scanner::ScanConfig {
+                redact: false,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            crate::scanner::scan_line(line, 1, "t", None, &engine, &cfg, &mut out);
+            let got: Vec<_> = out.iter().map(|f| (f.rule_id.as_str(), f.raw_secret.as_str())).collect();
+            assert_eq!(got, vec![("connection-string-password", secret)], "{line}");
+        }
+    }
+
+    #[test]
+    fn test_loose_password_rule_ignores_code_and_config_noise() {
+        let engine = only(vec![loose_password_rule()]);
+        for line in [
+            "bypass = true",
+            "compass: north",
+            "multipass: enabled",
+            "secret: false",
+            "password: null",
+            "pwd = /usr/local/bin",
+            "OLDPWD=/home/deploy",
+            "self.password = password",
+            "password = config.db.password",
+            r#"password = os.getenv("DB_PASSWORD")"#,
+        ] {
+            assert!(ids_for(&engine, line).is_empty(), "{line}");
+        }
+        for line in [
+            "password = summer2024",
+            r#"db_pass: "hunter2""#,
+            "dbPassword=Spring2024",
+            "$dbpasswd = 'letmein99';",
+            "spring.datasource.password=Welcome1",
+            "mail-pass: tr0ub4dor",
+            "DB_PWD=Autumn2023",
+        ] {
+            assert_eq!(ids_for(&engine, line), vec!["loose-password-assignment"], "{line}");
+        }
+    }
+
+    #[test]
+    fn test_keyword_and_loose_hits_never_hide_or_duplicate_other_findings() {
+        let mut extra = keyword_rules(&["password".into()]);
+        extra.push(loose_password_rule());
+        let engine = RuleEngine::build(true, extra).unwrap();
+        let without_keywords = |line: &str| {
+            ids_for(&engine, line)
+                .into_iter()
+                .filter(|id| !id.starts_with(KEYWORD_RULE_PREFIX))
+                .collect::<Vec<_>>()
+        };
+        // A search term inside a secret must not take the secret's finding away.
+        let line = r#"DB_PASSWORD="MyPassword!2024xyz#Q7""#;
+        assert!(ids_for(&engine, line).contains(&"keyword-password".to_string()));
+        assert_eq!(without_keywords(line), vec!["generic-high-entropy-secret"]);
+        // One secret, one finding: the loose rule only reports what nothing else does.
+        assert_eq!(
+            without_keywords(r#"<user username="admin" password="Tomcat99!" roles="x"/>"#),
+            vec!["xml-config-password"]
+        );
+        assert_eq!(without_keywords("password = summer2024"), vec!["loose-password-assignment"]);
+    }
+
+    #[test]
+    fn test_redacted_previews_keep_keyword_terms_but_hide_values() {
+        let engine = RuleEngine::build(true, keyword_rules(&["password".into()])).unwrap();
+        let cfg = crate::scanner::ScanConfig::default(); // redacting
+        let mut out = Vec::new();
+        let line = r#"DB_PASSWORD="MyPassword!2024xyz#Q7""#;
+        crate::scanner::scan_line(line, 1, "t", None, &engine, &cfg, &mut out);
+        assert!(!out.is_empty());
+        for f in &out {
+            assert!(f.line_preview.contains("DB_PASSWORD="), "{}: {}", f.rule_id, f.line_preview);
+            assert!(!f.line_preview.contains("MyPassword!2024xyz#Q7"), "{}", f.line_preview);
+        }
     }
 }

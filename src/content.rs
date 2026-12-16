@@ -146,7 +146,8 @@ fn pem_block(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     if let Some(rest) = tail[foot..].strip_prefix("-----END ") {
         if let Some(close) = rest.find("-----") {
             let label_ok = close <= 40 && rest[..close].contains("PRIVATE KEY");
-            if label_ok && is_key_material(&tail[..foot]) {
+            let middle = &tail[..foot];
+            if label_ok && has_key_body(middle) && is_key_material(middle) {
                 return Some((start, end + foot + "-----END ".len() + close + "-----".len()));
             }
         }
@@ -166,19 +167,28 @@ fn pem_block(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     seen_body.then_some((start, end + body.len()))
 }
 
+const PEM_FIELDS: &[&str] = &[
+    "Proc-Type:", "DEK-Info:", "Version:", "Comment:", "Hash:", "Charset:", "MessageID:",
+];
+
+fn pem_pieces(s: &str) -> impl Iterator<Item = &str> {
+    s.split('\n').flat_map(|l| l.split("\\n")).map(|piece| {
+        piece
+            .trim()
+            .trim_end_matches("\\r")
+            .trim_matches(|c: char| c.is_whitespace() || "\"'`+,;\\|>".contains(c))
+    })
+}
+
+/// True when `s` contains at least one non-empty base64 body line (not just headers/whitespace).
+fn has_key_body(s: &str) -> bool {
+    pem_pieces(s).any(|p| !p.is_empty() && !PEM_FIELDS.iter().any(|f| p.starts_with(f)))
+}
+
 /// True when every line (real or `\n`-escaped) is base64, a PEM header field, or
 /// blank, ignoring the quotes, commas and indentation of whatever it is embedded in.
 fn is_key_material(s: &str) -> bool {
-    const FIELDS: &[&str] = &[
-        "Proc-Type:", "DEK-Info:", "Version:", "Comment:", "Hash:", "Charset:", "MessageID:",
-    ];
-    s.split('\n').flat_map(|l| l.split("\\n")).all(|piece| {
-        let p = piece
-            .trim()
-            .trim_end_matches("\\r")
-            .trim_matches(|c: char| c.is_whitespace() || "\"'`+,;\\|>".contains(c));
-        is_base64(p) || FIELDS.iter().any(|f| p.starts_with(f))
-    })
+    pem_pieces(s).all(|p| is_base64(p) || PEM_FIELDS.iter().any(|f| p.starts_with(f)))
 }
 
 fn is_base64(s: &str) -> bool {
@@ -259,16 +269,79 @@ fn csv_record(text: &str, from: usize, quoting: &mut bool) -> (usize, usize) {
     (end, text[from..end].matches(',').count() + 1)
 }
 
-/// The nearest `{` before `pos` that is still open there.
+/// The nearest `{` before `pos` that is still open there, ignoring braces inside
+/// JSON string literals (including backslash-escaped JSON-in-a-string).
 fn enclosing_brace(text: &str, pos: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    for i in (pos.saturating_sub(MAX_LEAD)..pos).rev() {
-        match bytes[i] {
-            b'}' => depth += 1,
-            b'{' if depth == 0 => return Some(i),
-            b'{' => depth -= 1,
-            _ => {}
+    let lo = pos.saturating_sub(MAX_LEAD);
+    let escaped = text[pos..].starts_with("\\\"");
+    let scan_from = |start: usize, initial_in_string: bool| -> (bool, Option<usize>) {
+        let mut stack: Vec<usize> = Vec::new();
+        let mut in_string = initial_in_string;
+        let mut i = start;
+        while i < pos {
+            match bytes[i] {
+                b'\\' if escaped => {
+                    let mut n = 1;
+                    while i + n < pos && bytes[i + n] == b'\\' {
+                        n += 1;
+                    }
+                    if i + n < pos && bytes[i + n] == b'"' {
+                        if n % 2 == 0 {
+                            stack.clear();
+                            in_string = false;
+                        } else if n % 4 == 1 {
+                            in_string = !in_string;
+                        }
+                        i += n + 1;
+                        continue;
+                    }
+                    i += if n % 2 == 0 {
+                        n
+                    } else {
+                        (n + 1).min(pos - i)
+                    };
+                    continue;
+                }
+                b'"' if escaped => {
+                    // The enclosing outer JSON string opened/closed here.
+                    stack.clear();
+                    in_string = false;
+                }
+                b'\\' if in_string => {
+                    i += 2;
+                    continue;
+                }
+                b'"' => in_string = !in_string,
+                b'{' if !in_string => stack.push(i),
+                b'}' if !in_string => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        (in_string, stack.last().copied())
+    };
+    let (in_string, found) = scan_from(lo, false);
+    if !in_string {
+        return found;
+    }
+    // Either the `MAX_LEAD` window started mid-string or an unmatched `"` preceded
+    // the JSON object (e.g. Rust `r#"{...}"#` or Python `"""{...}"""`); retry.
+    let (in_string2, found2) = scan_from(lo, true);
+    if !in_string2 {
+        return found2;
+    }
+    // Both parities can collapse onto `in_string = true` at an earlier `\"` in
+    // non-JSON files (e.g. source code with raw strings and char literals). Check
+    // the nearest preceding `{` candidates directly as object starts.
+    if !escaped {
+        for brace in (lo..pos).rev().filter(|&idx| bytes[idx] == b'{').take(16) {
+            let (ins, top) = scan_from(brace, false);
+            if !ins && top == Some(brace) {
+                return Some(brace);
+            }
         }
     }
     None
@@ -352,5 +425,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_empty_pem_block_and_enclosing_brace_with_quoted_braces() {
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let end = concat!("-----END ", "PRIVATE KEY-----");
+        let empty = format!("{begin}\n{end}\n");
+        assert_eq!(whole_file_span("private-key-pem", &empty, 0, begin.len()), None);
+
+        let json = format!(
+            r#"prefix {{"note": "}}", "type": "service_account", "private_key": "{begin}\nAAAA1111BBBB\n{end}\n"}} suffix"#
+        );
+        let pat = r#""type": "service_account""#;
+        let start = json.find(pat).unwrap();
+        let (s, e) = whole_file_span("gcp-service-account-json", &json, start, start + pat.len())
+            .expect("should resolve enclosing JSON object");
+        assert_eq!(s, json.find('{').unwrap(), "span={:?}", &json[s..e]);
+        assert!(json[s..e].ends_with('}'));
+        assert!(json[s..e].contains("AAAA1111BBBB"));
+    }
+
+    #[test]
+    fn test_enclosing_brace_handles_raw_strings_and_quote_parity_traps() {
+        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----\\nAAAA1111\\n", "-----END ", "PRIVATE KEY-----");
+        let pat = r#""type": "service_account""#;
+
+        // `lo == 0` with an unmatched leading quote (e.g. Rust raw string literal).
+        let raw_at_start = format!(r##"r#"{{"note": "}}", {pat}, "private_key": "{pem}"}}"#"##);
+        let start = raw_at_start.find(pat).unwrap();
+        let (s, _) = whole_file_span("gcp-service-account-json", &raw_at_start, start, start + pat.len())
+            .expect("should find opening brace even when lo == 0");
+        assert_eq!(s, raw_at_start.find('{').unwrap());
+
+        // Earlier `\"` collapses both `scan(false)` and `scan(true)` onto `in_string == true`;
+        // fallback must still skip an inner `{` inside a string value and pick the real `{`.
+        let trapped = format!(
+            r##"let x = "a \" b"; r#"{{"msg": "hi {{ ", {pat}, "private_key": "{pem}"}}"#"##
+        );
+        let start = trapped.find(pat).unwrap();
+        let (s, _) = whole_file_span("gcp-service-account-json", &trapped, start, start + pat.len())
+            .expect("should recover opening brace after backslash-quote parity trap");
+        assert_eq!(s, trapped.find('{').unwrap(), "span={:?}", &trapped[s..]);
     }
 }

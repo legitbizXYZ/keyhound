@@ -1,6 +1,6 @@
 [package]
 name = "keyhound"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "High-speed secret, PII, and payment card scanner with in-memory archive support and interactive TUI"
@@ -10,7 +10,7 @@ repository = "https://github.com/legitbizXYZ/keyhound"
 homepage = "https://research.legitbiz.xyz"
 keywords = ["security", "secrets", "pii", "scanner", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["aur/", "docs/", "assets/", "PUBLISHING.md", "keyhound-baseline.json", "keyhound-report.json"]
+exclude = ["aur/", "packaging/", "docs/", "assets/", "PUBLISHING.md", "keyhound-baseline.json", "keyhound-report.json"]
 
 [dependencies]
 aho-corasick = "1"

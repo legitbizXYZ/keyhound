@@ -190,7 +190,7 @@ pub fn validate_us_routing(raw: &str) -> bool {
         .filter(|b| b.is_ascii_digit())
         .map(|b| (b - b'0') as u32)
         .collect();
-    if digits.len() != 9 {
+    if digits.len() != 9 || digits.iter().all(|&d| d == 0) {
         return false;
     }
     let prefix = digits[0] * 10 + digits[1];
@@ -213,7 +213,14 @@ pub fn validate_email(raw: &str) -> bool {
     let Some((local, domain)) = lower.split_once('@') else {
         return false;
     };
-    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.split('.').any(str::is_empty)
+        || local.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return false;
     }
     const IGNORED_DOMAINS: &[&str] = &[

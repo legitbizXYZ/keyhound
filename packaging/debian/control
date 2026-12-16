@@ -1,0 +1,29 @@
+Source: keyhound
+Section: utils
+Priority: optional
+Maintainer: legit{biz} Research <research@legitbiz.xyz>
+Build-Depends:
+ cargo,
+ debhelper-compat (= 13),
+ git,
+ rustc (>= 1.88),
+Standards-Version: 4.7.0
+Homepage: https://github.com/legitbizXYZ/keyhound
+Vcs-Browser: https://github.com/legitbizXYZ/keyhound
+Vcs-Git: https://github.com/legitbizXYZ/keyhound.git
+Rules-Requires-Root: no
+
+Package: keyhound
+Architecture: any
+Depends:
+ git,
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: High-speed secret, PII, and payment card scanner with TUI
+ keyhound is a fast, parallel Rust scanner for hardcoded secrets, API keys,
+ private keys, personal identifiable information (PII), and payment card
+ numbers across directories, git history, and in-memory archives (zip, tar,
+ tar.gz).
+ .
+ Includes an interactive Ratatui terminal UI, SARIF/JSON/NDJSON/grep reporting,
+ baseline diffing, and custom TOML rule support.

@@ -7,13 +7,16 @@ use keyhound::git::{
 };
 use keyhound::model::{Baseline, RuleCategory, ScanProgress, ScanReport, ScanStats, Severity};
 use keyhound::output::{human_size, printable, printable_block, render_report, OutputFormat};
-use keyhound::rules::{load_custom_config, RuleBuildOptions, RuleEngine, RuleSpec};
-use keyhound::scanner::{scan_paths, PathRemap, ScanConfig};
+use keyhound::rules::{
+    keyword_rules, load_custom_config, loose_password_rule, RuleBuildOptions, RuleEngine, RuleSpec,
+};
+use keyhound::scanner::{scan_paths, HiddenValues, PathRemap, ScanConfig};
 use keyhound::tui::{
-    run_tui, target_base_dir, MenuScanMode, MenuScanOutcome, MenuScanRequest, TuiOptions,
-    DEFAULT_BASELINE_FILE,
+    run_tui, target_base_dir, MenuScanMode, MenuScanOutcome, MenuScanRequest, RescanOutcome,
+    TuiOptions, DEFAULT_BASELINE_FILE,
 };
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -267,6 +270,10 @@ enum Commands {
         /// Show only PII and payment card rules
         #[arg(long)]
         only_pii: bool,
+
+        /// Include the loose grep-style password assignment rule
+        #[arg(long)]
+        loose_passwords: bool,
     },
 }
 
@@ -339,6 +346,18 @@ struct CommonScanArgs {
     /// Disable generic high-entropy assignment detection
     #[arg(long)]
     no_entropy: bool,
+
+    /// Enable loose grep-style password assignment matching (catches short/low-entropy passwords)
+    #[arg(long)]
+    loose_passwords: bool,
+
+    /// Ad-hoc case-insensitive keyword hunt (repeatable, like `grep -rni <term>`)
+    #[arg(short = 'k', long = "keyword", value_name = "TERM")]
+    keywords: Vec<String>,
+
+    /// Suppress stderr warnings, progress output, and tips (like `2>/dev/null`)
+    #[arg(short = 'q', long)]
+    quiet: bool,
 
     /// Also scan default-excluded lockfiles and minified assets
     #[arg(long)]
@@ -469,6 +488,103 @@ impl Project {
         }
     }
 
+    /// The project for one or more filesystem targets.
+    ///
+    /// Multiple targets only inherit a git repository's config, baseline, and path
+    /// remapping when every target lies inside that same repository; otherwise an
+    /// unrelated sweep run from inside a repo stays standalone and never prepends
+    /// the repo subdirectory onto external paths.
+    fn for_paths(paths: &[PathBuf]) -> Self {
+        if paths.len() <= 1 {
+            return Self::containing(paths.first().map(PathBuf::as_path).unwrap_or(Path::new(".")));
+        }
+        let git_root_of = |p: &Path| -> Option<PathBuf> {
+            let canon = target_base_dir(p).canonicalize().ok()?;
+            canon
+                .ancestors()
+                .find(|d| d.join(".git").exists())
+                .map(Path::to_path_buf)
+        };
+        let roots: Vec<Option<PathBuf>> = paths.iter().map(|p| git_root_of(p)).collect();
+        let first_root = roots.first().cloned().flatten();
+        if let Some(root) = first_root.filter(|r| roots.iter().all(|x| x.as_ref() == Some(r))) {
+            let displayed = |p: &Path| {
+                let s = p.to_string_lossy();
+                s.strip_prefix("./").unwrap_or(&s).to_string()
+            };
+            // Match the repository root in the callers' un-canonicalized spelling too so
+            // absolute paths passed through a symlinked prefix (e.g. /var -> /private/var)
+            // still remap to root-relative paths for baseline matching.
+            let common_abs_root = if paths.iter().all(|p| p.is_absolute()) {
+                let raw_roots: Vec<Option<PathBuf>> = paths
+                    .iter()
+                    .map(|p| {
+                        p.ancestors()
+                            .find(|d| d.canonicalize().ok().as_deref() == Some(root.as_path()))
+                            .map(Path::to_path_buf)
+                    })
+                    .collect();
+                raw_roots
+                    .first()
+                    .cloned()
+                    .flatten()
+                    .filter(|r| raw_roots.iter().all(|x| x.as_ref() == Some(r)))
+            } else {
+                None
+            };
+            let all_plain_rel = paths.iter().all(|p| {
+                let d = displayed(p);
+                !p.is_absolute() && d != ".." && !d.starts_with("../") && !d.starts_with("..\\")
+            });
+            let cwd_canon = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
+            let cwd_rel = cwd_canon.as_deref().and_then(|c| c.strip_prefix(&root).ok());
+            let remap = if let Some(abs_root) = common_abs_root {
+                Some(PathRemap {
+                    strip: format!("{}/", abs_root.to_string_lossy().trim_end_matches('/')),
+                    prepend: String::new(),
+                })
+            } else if all_plain_rel {
+                cwd_rel
+                    .filter(|r| !r.as_os_str().is_empty())
+                    .map(|r| PathRemap {
+                        strip: String::new(),
+                        prepend: format!("{}/", r.to_string_lossy()),
+                    })
+            } else {
+                None
+            };
+            let mut search = Vec::new();
+            if let Some(cwd) = cwd_canon.as_deref().filter(|c| c.starts_with(&root)) {
+                search.extend(
+                    cwd.ancestors()
+                        .take_while(|d| d.starts_with(&root))
+                        .map(Path::to_path_buf),
+                );
+            } else {
+                search.push(root.clone());
+            }
+            return Project {
+                search,
+                root,
+                remap,
+            };
+        }
+        let any_abs_or_parent = paths.iter().any(|p| {
+            let s = p.to_string_lossy();
+            p.is_absolute() || s == ".." || s.starts_with("../") || s.starts_with("..\\")
+        });
+        let search = if !any_abs_or_parent && git_root_of(Path::new(".")).is_none() {
+            vec![PathBuf::from(".")]
+        } else {
+            Vec::new()
+        };
+        Project {
+            search,
+            root: PathBuf::from("."),
+            remap: None,
+        }
+    }
+
     /// The project for a git scan, whose paths are always root-relative already.
     fn git(path: &Path) -> Self {
         let root = git_toplevel(path).unwrap_or_else(|| target_base_dir(path));
@@ -529,7 +645,9 @@ fn build_engine_and_config(
 
     if let Some(ref cfg_path) = cfg_path {
         let custom = load_custom_config(cfg_path)?;
-        warn_unknown_keys(cfg_path, &custom.unknown_keys);
+        if !common.quiet {
+            warn_unknown_keys(cfg_path, &custom.unknown_keys);
+        }
         if fingerprint_key.is_none() {
             fingerprint_key = custom
                 .fingerprint_key
@@ -566,6 +684,22 @@ fn build_engine_and_config(
         Some(p) => Baseline::load_or_default(p)?,
         None => Baseline::default(),
     };
+
+    if common.loose_passwords {
+        extra_rules.push(loose_password_rule());
+    }
+    if !common.keywords.is_empty() {
+        let mut used_ids: HashSet<String> = extra_rules.iter().map(|r| r.id.clone()).collect();
+        for mut rule in keyword_rules(&common.keywords) {
+            let base = rule.id.clone();
+            let mut n = 2usize;
+            while !used_ids.insert(rule.id.clone()) {
+                rule.id = format!("{base}-{n}");
+                n += 1;
+            }
+            extra_rules.push(rule);
+        }
+    }
 
     let engine = RuleEngine::build_with_options(
         RuleBuildOptions {
@@ -651,7 +785,10 @@ fn write_report(report: &ScanReport, common: &CommonScanArgs, engine: &RuleEngin
         colored::control::set_override(false);
     }
     let un = &report.stats.unscanned;
-    if !un.is_empty() && (common.output.is_some() || common.format != OutputFormat::Pretty) {
+    if !common.quiet
+        && !un.is_empty()
+        && (common.output.is_some() || common.format != OutputFormat::Pretty)
+    {
         note!(
             "{} {} not scanned, e.g. {} ({})",
             "warning:".yellow().bold(),
@@ -667,16 +804,19 @@ fn write_report(report: &ScanReport, common: &CommonScanArgs, engine: &RuleEngin
         let mut writer = BufWriter::new(file);
         render_report(report, common.format, &specs, &mut writer)?;
         writer.flush()?;
-        note!(
-            "wrote {} → {}",
-            plural(report.findings.len(), "finding"),
-            out_path.display()
-        );
+        if !common.quiet {
+            note!(
+                "wrote {} → {}",
+                plural(report.findings.len(), "finding"),
+                printable(&out_path.display().to_string())
+            );
+        }
     } else {
         let stdout = io::stdout();
         let mut handle = BufWriter::new(stdout.lock());
         render_report(report, common.format, &specs, &mut handle)?;
-        if stdout_is_tty
+        if !common.quiet
+            && stdout_is_tty
             && common.format == OutputFormat::Pretty
             && !report.findings.is_empty()
             && !common.save_baseline
@@ -718,7 +858,7 @@ fn save_report_to_baseline(
             "{} saved {} new · {total} total → {}",
             "✓".green().bold(),
             total - before,
-            shown(target_path)
+            printable(&shown(target_path))
         )?;
     }
     Ok(())
@@ -749,6 +889,9 @@ struct MenuBaseSettings {
     rev: Option<String>,
     since: Option<String>,
     all_refs: bool,
+    all_occurrences: bool,
+    loose_passwords: bool,
+    keywords: Vec<String>,
 }
 
 impl Default for MenuBaseSettings {
@@ -769,8 +912,83 @@ impl Default for MenuBaseSettings {
             rev: None,
             since: None,
             all_refs: false,
+            all_occurrences: false,
+            loose_passwords: false,
+            keywords: Vec::new(),
         }
     }
+}
+
+struct ScanRun {
+    report: ScanReport,
+    hidden_values: HiddenValues,
+    hidden_sensitive_files: HashSet<String>,
+}
+
+fn clone_scan_cfg(src: &ScanConfig, progress: Arc<ScanProgress>) -> ScanConfig {
+    ScanConfig {
+        min_severity: src.min_severity,
+        redact: src.redact,
+        include_ignored: src.include_ignored,
+        include_hidden: src.include_hidden,
+        skip_default_excludes: src.skip_default_excludes,
+        scan_archives: src.scan_archives,
+        scan_mail: src.scan_mail,
+        max_file_size: src.max_file_size,
+        max_archive_bytes: src.max_archive_bytes,
+        threads: src.threads,
+        allowlist: Allowlist {
+            path_patterns: src.allowlist.path_patterns.clone(),
+            secret_patterns: src.allowlist.secret_patterns.clone(),
+        },
+        baseline: src.baseline.clone(),
+        fingerprint_key: src.fingerprint_key.clone(),
+        path_remap: src.path_remap.clone(),
+        keep_baselined: src.keep_baselined,
+        tally: Default::default(),
+        progress: Some(progress),
+    }
+}
+
+/// Collects accepted baseline fingerprints plus a map from canonical finding
+/// fingerprints to any legacy (displayed-path) fingerprints that accepted them,
+/// so unignoring a legacy-baselined finding removes the legacy entry too.
+fn collect_accepted_and_aliases(
+    cfg: &ScanConfig,
+    findings: &[keyhound::model::Finding],
+) -> (HashSet<String>, HashMap<String, Vec<String>>) {
+    let mut accepted = cfg.baseline.fingerprints.clone();
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+    for f in findings {
+        if let Some(legacy) = cfg.legacy_fingerprint(f) {
+            if cfg.baseline.contains(&legacy) && legacy != f.fingerprint {
+                accepted.insert(f.fingerprint.clone());
+                let entry = aliases.entry(f.fingerprint.clone()).or_default();
+                if !entry.contains(&legacy) {
+                    entry.push(legacy);
+                }
+            }
+        }
+    }
+    (accepted, aliases)
+}
+
+/// True when `a` and `b` name the same file, even when one or both do not exist yet.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        if let Ok(c) = p.canonicalize() {
+            return c;
+        }
+        let parent = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match (parent.canonicalize(), p.file_name()) {
+            (Ok(cp), Some(name)) => cp.join(name),
+            _ => p.to_path_buf(),
+        }
+    };
+    norm(a) == norm(b)
 }
 
 fn execute_menu_scan(
@@ -784,8 +1002,7 @@ fn execute_menu_scan(
         .cloned()
         .unwrap_or_else(|| PathBuf::from("."));
     let project = match req.mode {
-        MenuScanMode::Files if req.paths.len() == 1 => Project::containing(&primary),
-        MenuScanMode::Files => Project::containing(Path::new(".")),
+        MenuScanMode::Files => Project::for_paths(&req.paths),
         MenuScanMode::GitHistory | MenuScanMode::GitStaged => Project::git(&primary),
     };
     let common = CommonScanArgs {
@@ -797,6 +1014,10 @@ fn execute_menu_scan(
         redact: req.redact,
         no_redact: false,
         no_entropy: base.no_entropy,
+        loose_passwords: base.loose_passwords,
+        keywords: base.keywords.clone(),
+        // Never write warnings straight to stderr while the TUI owns the alternate screen.
+        quiet: true,
         no_default_excludes: base.no_default_excludes,
         config: base.config.clone(),
         no_config: base.no_config,
@@ -839,7 +1060,7 @@ fn execute_menu_scan(
                 rev: if staged { None } else { base.rev.clone() },
                 since: if staged { None } else { base.since.clone() },
                 staged,
-                all_occurrences: false,
+                all_occurrences: !staged && base.all_occurrences,
                 all_refs: !staged && base.all_refs,
             };
             let report = scan_git(&primary, &built.engine, &built.scan_cfg, &opts)?;
@@ -847,21 +1068,18 @@ fn execute_menu_scan(
         }
     };
 
-    let cfg = &built.scan_cfg;
-    let mut accepted = cfg.baseline.fingerprints.clone();
-    accepted.extend(
-        report
-            .findings
-            .iter()
-            .filter(|f| cfg.is_baselined(f))
-            .map(|f| f.fingerprint.clone()),
-    );
+    let (accepted, fingerprint_aliases) =
+        collect_accepted_and_aliases(&built.scan_cfg, &report.findings);
+    let (hidden_values, hidden_sensitive_files) = built.scan_cfg.tally.take_hidden();
     let rules = built.engine.rules.iter().map(|r| r.spec.clone()).collect();
     Ok(MenuScanOutcome {
         report,
         root_path,
         baseline_path: built.baseline_path,
         accepted,
+        fingerprint_aliases,
+        hidden_values,
+        hidden_sensitive_files,
         staged,
         rules,
     })
@@ -877,11 +1095,20 @@ fn finish(
     source: Source,
     menu_base: MenuBaseSettings,
     initial_menu: MenuScanRequest,
-    scan: &(dyn Fn(&BuiltScan, Arc<ScanProgress>) -> Result<ScanReport> + Sync),
+    scan: &(dyn Fn(&BuiltScan, Arc<ScanProgress>) -> Result<ScanRun> + Sync),
 ) -> Result<ExitCode> {
-    if let Some(out) = common.output.as_deref().filter(|_| built.baseline_loaded) {
-        let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
-        if same(out, &built.baseline_path) {
+    if let Some(out) = common
+        .output
+        .as_deref()
+        .filter(|_| built.baseline_loaded || common.save_baseline)
+    {
+        if same_path(out, &built.baseline_path) {
+            if common.save_baseline {
+                bail!(
+                    "{} is the baseline destination; write the report to a different -o path when using --save-baseline",
+                    out.display()
+                );
+            }
             // The report leaves out what that baseline accepts, so it would be lost.
             bail!(
                 "{} is the active baseline; add to it with --save-baseline, or replace it with --no-baseline -o",
@@ -896,13 +1123,14 @@ fn finish(
         Source::History => format!("git history of {}", primary.display()),
         Source::Staged => "staged git changes".into(),
     };
-    let report = {
+    let run = {
         let progress = Arc::new(ScanProgress::new());
         built.scan_cfg.progress = Some(Arc::clone(&progress));
-        let _notice = ScanNotice::show(&notice_label, Arc::clone(&progress));
+        let _notice = (!common.quiet).then(|| ScanNotice::show(&notice_label, Arc::clone(&progress)));
         scan(&built, progress)?
     };
     built.scan_cfg.progress = None;
+    let report = run.report;
 
     if common.interactive {
         if report.findings.is_empty() {
@@ -913,29 +1141,34 @@ fn finish(
             }
             return Ok(ExitCode::SUCCESS);
         }
-        let cfg = &built.scan_cfg;
-        let mut accepted = cfg.baseline.fingerprints.clone();
-        // Also covers findings only a legacy (target-relative) fingerprint accepts.
-        accepted.extend(
-            report
-                .findings
-                .iter()
-                .filter(|f| cfg.is_baselined(f))
-                .map(|f| f.fingerprint.clone()),
-        );
+        let (accepted, fingerprint_aliases) =
+            collect_accepted_and_aliases(&built.scan_cfg, &report.findings);
         let rules = built.engine.rules.iter().map(|r| r.spec.clone()).collect();
         let open = run_tui(TuiOptions {
             report,
             root_path: tui_root,
             baseline_path: built.baseline_path.clone(),
             accepted,
+            fingerprint_aliases,
+            hidden_values: run.hidden_values,
+            hidden_sensitive_files: run.hidden_sensitive_files,
             min_severity: common.min_severity,
             staged: source == Source::Staged,
             plaintext: !common.redact,
             start_in_menu: false,
             initial_menu,
             rules,
-            rescan: &|progress| scan(&built, progress),
+            rescan: &|progress| {
+                let run = scan(&built, progress)?;
+                let (_, fingerprint_aliases) =
+                    collect_accepted_and_aliases(&built.scan_cfg, &run.report.findings);
+                Ok(RescanOutcome {
+                    report: run.report,
+                    fingerprint_aliases,
+                    hidden_values: run.hidden_values,
+                    hidden_sensitive_files: run.hidden_sensitive_files,
+                })
+            },
             run_menu_scan: &|req, progress| execute_menu_scan(req, &menu_base, progress),
         })?;
         let failed = common.fail_on_findings && open > 0;
@@ -946,7 +1179,7 @@ fn finish(
         let machine = common.format != OutputFormat::Pretty;
         if common.output.is_some() || machine {
             print_report(&report, common, &built.engine)?;
-        } else if !report.stats.unscanned.is_empty() {
+        } else if !common.quiet && !report.stats.unscanned.is_empty() {
             let un = &report.stats.unscanned;
             note!(
                 "{} {} not scanned, e.g. {} ({})",
@@ -972,7 +1205,7 @@ fn finish(
     if !common.fail_on_findings || report.findings.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
-    if common.format == OutputFormat::Pretty && common.output.is_none() {
+    if !common.quiet && common.format == OutputFormat::Pretty && common.output.is_none() {
         print_failure_hint(common, primary, source, report.findings.len());
     }
     Ok(ExitCode::from(1))
@@ -986,7 +1219,7 @@ fn print_ignored_env_tip(
     source: Source,
     cfg: &ScanConfig,
 ) {
-    let on_screen = common.format == OutputFormat::Pretty && common.output.is_none();
+    let on_screen = !common.quiet && common.format == OutputFormat::Pretty && common.output.is_none();
     if source != Source::Files || !on_screen || cfg.include_ignored || !cfg.include_hidden {
         return;
     }
@@ -1219,7 +1452,7 @@ fn run_hook(action: HookAction) -> Result<()> {
                 out,
                 "{} installed pre-commit hook → {}",
                 "✓".green().bold(),
-                hook_path.display()
+                printable(&hook_path.display().to_string())
             )?;
         }
         HookAction::Uninstall { path, force } => {
@@ -1231,8 +1464,9 @@ fn run_hook(action: HookAction) -> Result<()> {
                 );
             }
             let hook_path = loc.dir.join("pre-commit");
+            let hook_shown = printable(&hook_path.display().to_string()).into_owned();
             if fs::symlink_metadata(&hook_path).is_err() {
-                writeln!(out, "no pre-commit hook installed at {}", hook_path.display())?;
+                writeln!(out, "no pre-commit hook installed at {hook_shown}")?;
                 return Ok(());
             }
             let existing = fs::read_to_string(&hook_path).unwrap_or_default();
@@ -1252,14 +1486,14 @@ fn run_hook(action: HookAction) -> Result<()> {
                 .with_context(|| format!("failed to remove {}", hook_path.display()))?;
             writeln!(
                 out,
-                "{} removed pre-commit hook {}",
-                "✓".green().bold(),
-                hook_path.display()
+                "{} removed pre-commit hook {hook_shown}",
+                "✓".green().bold()
             )?;
         }
         HookAction::Status { path } => {
             let loc = git_hooks_dir(&path)?;
             let hook_path = loc.dir.join("pre-commit");
+            let hook_shown = printable(&hook_path.display().to_string()).into_owned();
             let scope_note = if loc.is_global {
                 " (global core.hooksPath)"
             } else {
@@ -1269,19 +1503,15 @@ fn run_hook(action: HookAction) -> Result<()> {
                 writeln!(
                     out,
                     "not installed  {}",
-                    format!(
-                        "(run `keyhound hook install` to create {}{scope_note})",
-                        hook_path.display()
-                    )
-                    .dimmed()
+                    format!("(run `keyhound hook install` to create {hook_shown}{scope_note})")
+                        .dimmed()
                 )?;
                 return Ok(());
             }
             if !hook_path.exists() {
                 writeln!(
                     out,
-                    "broken symlink pre-commit hook at {}{scope_note} (not managed by keyhound)",
-                    hook_path.display()
+                    "broken symlink pre-commit hook at {hook_shown}{scope_note} (not managed by keyhound)"
                 )?;
                 return Ok(());
             }
@@ -1292,13 +1522,12 @@ fn run_hook(action: HookAction) -> Result<()> {
                     out,
                     "{} installed{modified}  {}",
                     "✓".green().bold(),
-                    format!("{}{scope_note}", hook_path.display()).dimmed()
+                    format!("{hook_shown}{scope_note}").dimmed()
                 )?;
             } else {
                 writeln!(
                     out,
-                    "custom pre-commit hook present at {}{scope_note} (not managed by keyhound)",
-                    hook_path.display()
+                    "custom pre-commit hook present at {hook_shown}{scope_note} (not managed by keyhound)"
                 )?;
             }
         }
@@ -1314,8 +1543,7 @@ fn launch_tui_menu(
     ensure_tty()?;
     let primary = paths.first().cloned().unwrap_or_else(|| PathBuf::from("."));
     let project = match initial_menu.mode {
-        MenuScanMode::Files if paths.len() == 1 => Project::containing(&primary),
-        MenuScanMode::Files => Project::containing(Path::new(".")),
+        MenuScanMode::Files => Project::for_paths(&paths),
         MenuScanMode::GitHistory | MenuScanMode::GitStaged => Project::git(&primary),
     };
     let preview_common = CommonScanArgs {
@@ -1327,6 +1555,9 @@ fn launch_tui_menu(
         redact: initial_menu.redact,
         no_redact: false,
         no_entropy: menu_base.no_entropy,
+        loose_passwords: menu_base.loose_passwords,
+        keywords: menu_base.keywords.clone(),
+        quiet: false,
         no_default_excludes: menu_base.no_default_excludes,
         config: menu_base.config.clone(),
         no_config: menu_base.no_config,
@@ -1361,6 +1592,9 @@ fn launch_tui_menu(
         root_path: primary,
         baseline_path: built.baseline_path,
         accepted: built.scan_cfg.baseline.fingerprints,
+        fingerprint_aliases: HashMap::new(),
+        hidden_values: HashMap::new(),
+        hidden_sensitive_files: HashSet::new(),
         min_severity: menu_base.min_severity,
         staged: initial_menu.mode == MenuScanMode::GitStaged,
         plaintext: !initial_menu.redact,
@@ -1368,7 +1602,7 @@ fn launch_tui_menu(
         initial_menu,
         rules,
         rescan: &|progress| {
-            execute_menu_scan(&default_req, &menu_base, progress).map(|o| o.report)
+            execute_menu_scan(&default_req, &menu_base, progress).map(RescanOutcome::from)
         },
         run_menu_scan: &|req, progress| execute_menu_scan(req, &menu_base, progress),
     })?;
@@ -1402,11 +1636,7 @@ fn run() -> Result<ExitCode> {
                 ensure_tty()?;
             }
             let primary = paths.first().cloned().unwrap_or_else(|| PathBuf::from("."));
-            let project = if paths.len() == 1 {
-                Project::containing(&primary)
-            } else {
-                Project::containing(Path::new("."))
-            };
+            let project = Project::for_paths(&paths);
             let built = build_engine_and_config(
                 &common,
                 &project,
@@ -1438,6 +1668,8 @@ fn run() -> Result<ExitCode> {
                 baseline: common.baseline.clone(),
                 no_baseline: common.no_baseline,
                 threads,
+                loose_passwords: common.loose_passwords,
+                keywords: common.keywords.clone(),
                 ..MenuBaseSettings::default()
             };
             let initial_menu = MenuScanRequest {
@@ -1459,31 +1691,14 @@ fn run() -> Result<ExitCode> {
                 menu_base,
                 initial_menu,
                 &|b, progress| {
-                    let mut cfg = ScanConfig {
-                        min_severity: b.scan_cfg.min_severity,
-                        redact: b.scan_cfg.redact,
-                        include_ignored: b.scan_cfg.include_ignored,
-                        include_hidden: b.scan_cfg.include_hidden,
-                        skip_default_excludes: b.scan_cfg.skip_default_excludes,
-                        scan_archives: b.scan_cfg.scan_archives,
-                        scan_mail: b.scan_cfg.scan_mail,
-                        max_file_size: b.scan_cfg.max_file_size,
-                        max_archive_bytes: b.scan_cfg.max_archive_bytes,
-                        threads: b.scan_cfg.threads,
-                        allowlist: Allowlist {
-                            path_patterns: b.scan_cfg.allowlist.path_patterns.clone(),
-                            secret_patterns: b.scan_cfg.allowlist.secret_patterns.clone(),
-                        },
-                        baseline: b.scan_cfg.baseline.clone(),
-                        fingerprint_key: b.scan_cfg.fingerprint_key.clone(),
-                        path_remap: b.scan_cfg.path_remap.clone(),
-                        keep_baselined: b.scan_cfg.keep_baselined,
-                        tally: Default::default(),
-                        progress: Some(progress),
-                    };
+                    let cfg = clone_scan_cfg(&b.scan_cfg, progress);
                     let report = scan_paths(&paths, &b.engine, &cfg)?;
-                    cfg.progress = None;
-                    Ok(report)
+                    let (hidden_values, hidden_sensitive_files) = cfg.tally.take_hidden();
+                    Ok(ScanRun {
+                        report,
+                        hidden_values,
+                        hidden_sensitive_files,
+                    })
                 },
             );
         }
@@ -1532,6 +1747,9 @@ fn run() -> Result<ExitCode> {
                 rev,
                 since,
                 all_refs: all,
+                all_occurrences,
+                loose_passwords: common.loose_passwords,
+                keywords: common.keywords.clone(),
                 ..MenuBaseSettings::default()
             };
             let initial_menu = MenuScanRequest {
@@ -1582,6 +1800,9 @@ fn run() -> Result<ExitCode> {
                 || max_commits.is_some()
                 || rev.is_some()
                 || since.is_some();
+            if git_mode && paths.len() > 1 {
+                bail!("git mode accepts a single repository path");
+            }
             let initial_menu = MenuScanRequest {
                 paths: paths.clone(),
                 mode: if staged {
@@ -1614,6 +1835,7 @@ fn run() -> Result<ExitCode> {
                 rev,
                 since,
                 all_refs: all,
+                ..MenuBaseSettings::default()
             };
             return launch_tui_menu(paths, initial_menu, menu_base);
         }
@@ -1626,6 +1848,7 @@ fn run() -> Result<ExitCode> {
             no_entropy,
             pii,
             only_pii,
+            loose_passwords,
         } => {
             let mut extra_rules = Vec::new();
             let config = config.or_else(|| {
@@ -1636,6 +1859,9 @@ fn run() -> Result<ExitCode> {
                 let custom = load_custom_config(cfg_path)?;
                 warn_unknown_keys(cfg_path, &custom.unknown_keys);
                 extra_rules.extend(custom.rules.into_iter().map(RuleSpec::from));
+            }
+            if loose_passwords {
+                extra_rules.push(loose_password_rule());
             }
             let engine = RuleEngine::build_with_options(
                 RuleBuildOptions {
@@ -1663,8 +1889,13 @@ fn finish_git(
     initial_menu: MenuScanRequest,
 ) -> Result<ExitCode> {
     let source = if opts.staged { Source::Staged } else { Source::History };
-    if source == Source::History && opts.rev.is_none() && !opts.all_refs && is_unborn(path) {
-        note!("{} has no commits yet", path.display());
+    if !common.quiet
+        && source == Source::History
+        && opts.rev.is_none()
+        && !opts.all_refs
+        && is_unborn(path)
+    {
+        note!("{} has no commits yet", printable(&path.display().to_string()));
     }
     let paths = vec![path.to_path_buf()];
     finish(
@@ -1676,29 +1907,14 @@ fn finish_git(
         menu_base,
         initial_menu,
         &|b, progress| {
-            let cfg = ScanConfig {
-                min_severity: b.scan_cfg.min_severity,
-                redact: b.scan_cfg.redact,
-                include_ignored: b.scan_cfg.include_ignored,
-                include_hidden: b.scan_cfg.include_hidden,
-                skip_default_excludes: b.scan_cfg.skip_default_excludes,
-                scan_archives: b.scan_cfg.scan_archives,
-                scan_mail: b.scan_cfg.scan_mail,
-                max_file_size: b.scan_cfg.max_file_size,
-                max_archive_bytes: b.scan_cfg.max_archive_bytes,
-                threads: b.scan_cfg.threads,
-                allowlist: Allowlist {
-                    path_patterns: b.scan_cfg.allowlist.path_patterns.clone(),
-                    secret_patterns: b.scan_cfg.allowlist.secret_patterns.clone(),
-                },
-                baseline: b.scan_cfg.baseline.clone(),
-                fingerprint_key: b.scan_cfg.fingerprint_key.clone(),
-                path_remap: b.scan_cfg.path_remap.clone(),
-                keep_baselined: b.scan_cfg.keep_baselined,
-                tally: Default::default(),
-                progress: Some(progress),
-            };
-            scan_git(path, &b.engine, &cfg, &opts)
+            let cfg = clone_scan_cfg(&b.scan_cfg, progress);
+            let report = scan_git(path, &b.engine, &cfg, &opts)?;
+            let (hidden_values, hidden_sensitive_files) = cfg.tally.take_hidden();
+            Ok(ScanRun {
+                report,
+                hidden_values,
+                hidden_sensitive_files,
+            })
         },
     )
 }

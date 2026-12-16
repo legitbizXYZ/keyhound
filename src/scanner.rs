@@ -4,7 +4,8 @@ use crate::entropy::{char_class_count, is_hex, shannon_entropy};
 use crate::git::tracked_but_ignored;
 use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader, MailScanResult};
 use crate::filter::{
-    decode_text, has_inline_ignore, is_default_skipped_path, is_likely_placeholder_full, Allowlist,
+    decode_text, has_inline_ignore, is_default_skipped_path, is_likely_placeholder_full,
+    is_loose_password_noise, Allowlist,
 };
 use crate::model::{
     compute_finding_fingerprint, content_digest, redact_email, redact_seed_phrase,
@@ -15,7 +16,7 @@ use crate::output::human_size;
 use crate::preview::{
     collapse_whitespace, find_copies, head, merge_redactions, render_around, tail, Redaction,
 };
-use crate::rules::{RuleEngine, RuleSpec, ScanMode};
+use crate::rules::{is_keyword_rule, RuleEngine, RuleSpec, ScanMode, LOOSE_PASSWORD_RULE_ID};
 use crate::validators;
 use anyhow::Result;
 use ignore::{WalkBuilder, WalkState};
@@ -55,18 +56,27 @@ pub struct ScanConfig {
     pub progress: Option<Arc<ScanProgress>>,
 }
 
+/// Per-file `(raw, redacted)` pairs for suppressed or allowlisted values.
+pub type HiddenValues = HashMap<String, Vec<(String, String)>>;
+
 /// What a scan recognised but did not report, so that a clean verdict can say so.
 /// Entries are unique per finding / file, however often they are met in history.
+/// In TUI mode (`keep_baselined`), also retains suppressed/allowlisted values so the
+/// masked source pane hides them instead of displaying them in plaintext.
 #[derive(Debug, Default)]
 pub struct Tally {
     suppressed: Mutex<HashSet<String>>,
     allowlisted: Mutex<HashSet<String>>,
+    hidden_values: Mutex<HiddenValues>,
+    hidden_sensitive_files: Mutex<HashSet<String>>,
 }
 
 impl Tally {
     pub(crate) fn reset(&self) {
         self.suppressed.lock().unwrap().clear();
         self.allowlisted.lock().unwrap().clear();
+        self.hidden_values.lock().unwrap().clear();
+        self.hidden_sensitive_files.lock().unwrap().clear();
     }
 
     /// Findings silenced by an inline marker.
@@ -77,6 +87,31 @@ impl Tally {
     /// Files and values skipped by the allowlist.
     pub fn allowlisted(&self) -> usize {
         self.allowlisted.lock().unwrap().len()
+    }
+
+    /// Drains suppressed/allowlisted `(raw, redacted)` pairs per file and any files
+    /// with a suppressed/allowlisted signature-only secret (populated when
+    /// `ScanConfig::keep_baselined` is true).
+    pub fn take_hidden(&self) -> (HiddenValues, HashSet<String>) {
+        (
+            std::mem::take(&mut *self.hidden_values.lock().unwrap()),
+            std::mem::take(&mut *self.hidden_sensitive_files.lock().unwrap()),
+        )
+    }
+
+    fn record_hidden(&self, path: &str, spec: &RuleSpec, raw: &str, redacted: &str) {
+        if is_signature_rule(spec) {
+            self.hidden_sensitive_files
+                .lock()
+                .unwrap()
+                .insert(path.to_string());
+        } else if !is_keyword(spec) && raw.len() >= 4 {
+            let mut map = self.hidden_values.lock().unwrap();
+            let entry = map.entry(path.to_string()).or_default();
+            if !entry.iter().any(|(r, _)| r == raw) {
+                entry.push((raw.to_string(), redacted.to_string()));
+            }
+        }
     }
 }
 
@@ -93,10 +128,22 @@ impl ScanConfig {
     /// The project-root-relative form of a displayed path.
     pub fn canonical_path<'p>(&self, display: &'p str) -> Cow<'p, str> {
         match &self.path_remap {
-            Some(m) => match display.strip_prefix(m.strip.as_str()) {
-                Some(rest) => Cow::Owned(format!("{}{rest}", m.prepend)),
-                None => Cow::Borrowed(display),
-            },
+            Some(m) => {
+                // Never prepend a relative subdirectory onto an absolute or `..` path.
+                let file_part = display.split("::").next().unwrap_or(display);
+                if m.strip.is_empty()
+                    && (Path::new(file_part).is_absolute()
+                        || file_part == ".."
+                        || file_part.starts_with("../")
+                        || file_part.starts_with("..\\"))
+                {
+                    return Cow::Borrowed(display);
+                }
+                match display.strip_prefix(m.strip.as_str()) {
+                    Some(rest) => Cow::Owned(format!("{}{rest}", m.prepend)),
+                    None => Cow::Borrowed(display),
+                }
+            }
             None => Cow::Borrowed(display),
         }
     }
@@ -121,6 +168,21 @@ impl ScanConfig {
             .insert(format!("path:{display}"));
     }
 
+    /// Pre-remapping (displayed-path) fingerprint for baselines written before paths
+    /// were normalised to the project root, or `None` when not applicable.
+    pub fn legacy_fingerprint(&self, f: &Finding) -> Option<String> {
+        (self.path_remap.is_some() && f.raw_content.is_none()).then(|| {
+            compute_finding_fingerprint(
+                &f.rule_id,
+                &f.path,
+                &f.raw_secret,
+                &f.redacted_secret,
+                f.category,
+                self.fingerprint_key.as_deref(),
+            )
+        })
+    }
+
     /// True when the baseline accepts this finding.
     pub fn is_baselined(&self, f: &Finding) -> bool {
         if self.baseline.fingerprints.is_empty() {
@@ -131,16 +193,8 @@ impl ScanConfig {
         }
         // Baselines written before paths were project-relative hashed the displayed path.
         // They also accepted any content for whole-file findings, which is not carried over.
-        self.path_remap.is_some()
-            && f.raw_content.is_none()
-            && self.baseline.contains(&compute_finding_fingerprint(
-                &f.rule_id,
-                &f.path,
-                &f.raw_secret,
-                &f.redacted_secret,
-                f.category,
-                self.fingerprint_key.as_deref(),
-            ))
+        self.legacy_fingerprint(f)
+            .is_some_and(|fp| self.baseline.contains(&fp))
     }
 
     /// Drops baselined findings, returning how many were dropped. Runs last, after
@@ -267,6 +321,17 @@ pub(crate) fn is_signature_rule(spec: &RuleSpec) -> bool {
     spec.preview_match_only || matches!(spec.id.as_str(), "private-key-pem" | "putty-private-key")
 }
 
+/// A `-k` search-term rule (see [`is_keyword_rule`]).
+fn is_keyword(spec: &RuleSpec) -> bool {
+    is_keyword_rule(&spec.id, &spec.description)
+}
+
+/// Rules that only add to what the others report: keyword hits (search terms) and
+/// the loose password guess. They never take another rule's finding away.
+fn is_fallback_rule(spec: &RuleSpec) -> bool {
+    is_keyword(spec) || spec.id == LOOSE_PASSWORD_RULE_ID
+}
+
 /// Collects the candidates of the given rules (indices into `engine.rules`) that
 /// apply to `mode`.
 ///
@@ -323,8 +388,14 @@ fn collect_matched<'a>(
             }
 
             let subject = secret_part(&spec.id, secret);
-            if !is_signature_rule(spec) {
-                let reject_plain_urls = spec.is_generic || is_contextual_rule(spec);
+            if spec.id == LOOSE_PASSWORD_RULE_ID && is_loose_password_noise(subject) {
+                continue;
+            }
+            // A keyword hunt reports its term wherever it is, placeholder or not.
+            if !is_signature_rule(spec) && !is_keyword(spec) {
+                let reject_plain_urls = spec.is_generic
+                    || is_contextual_rule(spec)
+                    || spec.id == LOOSE_PASSWORD_RULE_ID;
                 let checksum_numeric = matches!(
                     spec.validator,
                     Some(
@@ -455,7 +526,8 @@ fn collect_line_hits<'a>(
 
 /// What a finding shows instead of its value.
 fn redacted_form(spec: &RuleSpec, secret: &str) -> String {
-    if is_signature_rule(spec) {
+    // A keyword is the user's own search term (and already in the rule id), not a value.
+    if is_signature_rule(spec) || is_keyword(spec) {
         secret.to_string()
     } else if spec.validator == Some(validators::ValidatorKind::Bip39Mnemonic) {
         redact_seed_phrase(secret)
@@ -514,9 +586,10 @@ fn build_redaction_spans<'a>(
 ) -> Vec<Redaction<'a>> {
     let spec_of = |h: &Hit| &engine.rules[h.cand.rule_idx].spec;
     let hidden = || {
-        hits.iter()
-            .zip(redacted)
-            .filter(|(h, _)| !is_signature_rule(spec_of(h)) && !h.cand.allowlisted)
+        hits.iter().zip(redacted).filter(|(h, _)| {
+            let spec = spec_of(h);
+            !is_signature_rule(spec) && !is_keyword(spec) && !h.cand.allowlisted
+        })
     };
     let matches = hidden().map(|(h, r)| Redaction {
         start: h.cand.start,
@@ -593,6 +666,7 @@ impl Precedence {
         let counts = |h: &Hit| {
             (include_filtered || (!h.suppressed && !h.cand.allowlisted))
                 && spec_of(h).severity >= cfg.min_severity
+                && !is_fallback_rule(spec_of(h))
         };
         let spans = |want: &dyn Fn(&RuleSpec) -> bool| {
             Intervals::new(
@@ -624,11 +698,13 @@ impl Precedence {
             && spec.validator == Some(validators::ValidatorKind::Email);
         // A generic match overlapping a specific one is noise; `user:pass@host` is not
         // an email address; a provider rule beats a guess from context; a service
-        // account's private key is part of it.
+        // account's private key is part of it; the loose guess yields to every rule.
         (spec.is_generic && self.specific.overlaps(s, e))
             || (is_email && self.secrets.overlaps(s, e))
             || (is_contextual_rule(spec) && self.providers.overlaps(s, e))
             || (spec.id == "private-key-pem" && self.accounts.overlaps(s, e))
+            || (spec.id == LOOSE_PASSWORD_RULE_ID
+                && (self.specific.overlaps(s, e) || self.secrets.overlaps(s, e)))
     }
 }
 
@@ -726,10 +802,18 @@ fn emit_findings(
         );
         if h.suppressed {
             cfg.tally.suppressed.lock().unwrap().insert(fingerprint);
+            if cfg.keep_baselined {
+                cfg.tally
+                    .record_hidden(path_str, spec, h.cand.secret, &redacted[i]);
+            }
             continue;
         }
         if h.cand.allowlisted {
             cfg.tally.allowlisted.lock().unwrap().insert(fingerprint);
+            if cfg.keep_baselined {
+                cfg.tally
+                    .record_hidden(path_str, spec, h.cand.secret, &redacted[i]);
+            }
             continue;
         }
         let (li, (ls, le)) = match lines {
@@ -938,7 +1022,27 @@ pub(crate) fn redact_text(text: &str, engine: &RuleEngine, cfg: &ScanConfig) -> 
         .iter()
         .map(|h| redacted_form(&engine.rules[h.cand.rule_idx].spec, h.cand.secret))
         .collect();
-    let spans = build_redaction_spans(text, &hits, &redacted, &blocks, engine);
+    let mut spans = build_redaction_spans(text, &hits, &redacted, &blocks, engine);
+    // Also hide the full block of inline whole-file exports/wallets (password-export-*,
+    // eth-keystore-json, metamask-vault, gcp-service-account-json) in commit subjects.
+    let block_redactions: Vec<Redaction> = hits
+        .iter()
+        .zip(&blocks)
+        .filter(|(h, _)| {
+            !h.cand.allowlisted && engine.rules[h.cand.rule_idx].spec.preview_match_only
+        })
+        .filter_map(|(_, &block)| {
+            block.map(|(start, end)| Redaction {
+                start,
+                end,
+                with: "****",
+            })
+        })
+        .collect();
+    if !block_redactions.is_empty() {
+        spans.extend(block_redactions);
+        spans = merge_redactions(spans);
+    }
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     for r in spans {
@@ -1124,22 +1228,22 @@ fn scan_file(
     }
     if cfg.scan_mail && looks_like_mail(&bytes) {
         let res = scan_mail_reader(&bytes[..], display_path, engine, cfg, 0);
-        return Some((bytes.len() as u64, c.absorb_mail(res)));
+        return Some((bytes.len() as u64, c.absorb_mail(res, cfg.progress.as_deref())));
     }
     let text = decode_text(&bytes)?;
+    let report_kind = if explicit_file { None } else { own_report(&text) };
+    if report_kind == Some(true) {
+        // Everything in it was found elsewhere already, but it must not go unnoticed;
+        // check before scanning so its entries do not pollute suppression tallies.
+        c.not_scanned(display_path, "keyhound report containing plaintext values");
+        return None;
+    }
     let mut findings = Vec::new();
     scan_text(&text, display_path, engine, cfg, &mut findings);
-    if !explicit_file && !findings.is_empty() {
-        match own_report(&text) {
-            // Everything in it was found elsewhere already, but it must not go unnoticed.
-            Some(true) => {
-                c.not_scanned(display_path, "keyhound report containing plaintext values");
-                return None;
-            }
-            // Only the signatures of whole-file findings are left in it.
-            Some(false) => findings.retain(|f| !f.signature_only),
-            None => {}
-        }
+    if report_kind == Some(false) {
+        // Only bare signature headers of whole-file findings belong in a redacted
+        // report; keep anything carrying an actual body (e.g. an injected key).
+        findings.retain(|f| !(f.signature_only && f.raw_content.is_none()));
     }
     Some((bytes.len() as u64, findings))
 }
@@ -1185,7 +1289,7 @@ fn scan_oversized_file(
         }
         let res = scan_mail_reader(file, display_path, engine, cfg, 0);
         let bytes = res.bytes_scanned;
-        return Some((bytes, c.absorb_mail(res)));
+        return Some((bytes, c.absorb_mail(res, cfg.progress.as_deref())));
     }
     if is_text(&head) {
         c.not_scanned(display_path, too_large(len));
@@ -1230,9 +1334,12 @@ impl Counters {
         });
     }
 
-    fn absorb_mail(&self, res: MailScanResult) -> Vec<Finding> {
+    fn absorb_mail(&self, res: MailScanResult, progress: Option<&ScanProgress>) -> Vec<Finding> {
         self.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
         self.files_skipped.fetch_add(res.parts_skipped, Ordering::Relaxed);
+        if let Some(p) = progress {
+            p.files_skipped.fetch_add(res.parts_skipped, Ordering::Relaxed);
+        }
         self.unscanned.lock().unwrap().extend(res.unscanned);
         res.findings
     }
@@ -1249,6 +1356,9 @@ fn scan_candidate(
     cfg: &ScanConfig,
     c: &Counters,
 ) -> Vec<Finding> {
+    if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+        return Vec::new();
+    }
     let skip = || {
         c.files_skipped.fetch_add(1, Ordering::Relaxed);
         if let Some(p) = &cfg.progress {
@@ -1305,7 +1415,7 @@ fn scan_candidate(
         let mail_bytes = res.bytes_scanned;
         c.files_scanned.fetch_add(1, Ordering::Relaxed);
         c.bytes_scanned.fetch_add(mail_bytes, Ordering::Relaxed);
-        let findings = c.absorb_mail(res);
+        let findings = c.absorb_mail(res, cfg.progress.as_deref());
         if let Some(p) = &cfg.progress {
             p.files_scanned.fetch_add(1, Ordering::Relaxed);
             p.bytes_scanned.fetch_add(mail_bytes, Ordering::Relaxed);
@@ -1359,20 +1469,34 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
                     && e.file_name() == ".git")
             });
 
+        // .gitignore does not apply to files git tracks. Collect them upfront so files
+        // re-included by `.ignore` are not scanned twice.
+        let tracked: HashSet<PathBuf> = if cfg.include_ignored {
+            HashSet::new()
+        } else {
+            tracked_but_ignored(target).into_iter().collect()
+        };
+        let seen_tracked: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
+
         let results: Mutex<Vec<Finding>> = Mutex::new(Vec::new());
         builder.build_parallel().run(|| {
             let counters = &counters;
             let results = &results;
+            let tracked = &tracked;
+            let seen_tracked = &seen_tracked;
             Box::new(move |entry| {
+                if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                    return WalkState::Quit;
+                }
                 match entry {
                     Ok(dent) => {
                         if dent.file_type().is_some_and(|ft| ft.is_file()) {
                             let p = dent.path();
-                            let display = p
-                                .strip_prefix(target)
-                                .unwrap_or(p)
-                                .to_string_lossy()
-                                .into_owned();
+                            let rel = p.strip_prefix(target).unwrap_or(p);
+                            if !tracked.is_empty() && tracked.contains(rel) {
+                                seen_tracked.lock().unwrap().insert(rel.to_path_buf());
+                            }
+                            let display = rel.to_string_lossy().into_owned();
                             let found = scan_candidate(
                                 p,
                                 &display,
@@ -1389,6 +1513,9 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
                     }
                     Err(e) => {
                         counters.files_skipped.fetch_add(1, Ordering::Relaxed);
+                        if let Some(p) = &cfg.progress {
+                            p.files_skipped.fetch_add(1, Ordering::Relaxed);
+                        }
                         record_walk_error(&e, target, counters);
                     }
                 }
@@ -1396,10 +1523,15 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
             })
         });
         let mut found = results.into_inner().unwrap();
-        if !cfg.include_ignored {
-            // .gitignore does not apply to files git tracks: they are part of the
-            // repository whatever it says.
-            for rel in tracked_but_ignored(target) {
+        let seen_tracked = seen_tracked.into_inner().unwrap();
+        if !tracked.is_empty() {
+            for rel in tracked {
+                if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                    break;
+                }
+                if seen_tracked.contains(&rel) {
+                    continue;
+                }
                 let hidden = rel
                     .components()
                     .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
@@ -1430,7 +1562,7 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
     let baselined_count = cfg.apply_baseline(&mut findings);
 
     let mut unscanned = counters.unscanned.into_inner().unwrap();
-    unscanned.sort_by(|a, b| a.path.cmp(&b.path));
+    sort_and_dedup_unscanned(&mut unscanned);
 
     let stats = ScanStats {
         files_scanned: counters.files_scanned.load(Ordering::Relaxed),
@@ -1499,6 +1631,9 @@ pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) ->
             let results = &results;
             scope.spawn(move || {
                 for f in files {
+                    if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                        break;
+                    }
                     let raw_display = f.to_string_lossy();
                     let display = raw_display.strip_prefix("./").unwrap_or(&raw_display);
                     let found = scan_candidate(f, display, true, true, engine, cfg, counters);
@@ -1529,14 +1664,36 @@ pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) ->
                         && e.file_name() == ".git")
                 });
 
+            let tracked_entries: Vec<(PathBuf, PathBuf)> = if cfg.include_ignored {
+                Vec::new()
+            } else {
+                dirs.iter()
+                    .flat_map(|&dir| {
+                        tracked_but_ignored(dir)
+                            .into_iter()
+                            .map(move |rel| (dir.join(&rel), rel))
+                    })
+                    .collect()
+            };
+            let tracked: HashSet<&Path> = tracked_entries.iter().map(|(p, _)| p.as_path()).collect();
+            let seen_tracked: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
+
             builder.build_parallel().run(|| {
                 let counters = &counters;
                 let results = &results;
+                let tracked = &tracked;
+                let seen_tracked = &seen_tracked;
                 Box::new(move |entry| {
+                    if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                        return WalkState::Quit;
+                    }
                     match entry {
                         Ok(dent) => {
                             if dent.file_type().is_some_and(|ft| ft.is_file()) {
                                 let p = dent.path();
+                                if !tracked.is_empty() && tracked.contains(p) {
+                                    seen_tracked.lock().unwrap().insert(p.to_path_buf());
+                                }
                                 let raw = p.to_string_lossy();
                                 let display = raw.strip_prefix("./").unwrap_or(&raw);
                                 let found = scan_candidate(
@@ -1565,30 +1722,32 @@ pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) ->
                 })
             });
 
-            if !cfg.include_ignored {
-                for &dir in &dirs {
-                    for rel in tracked_but_ignored(dir) {
-                        let hidden = rel
-                            .components()
-                            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-                        let path = dir.join(&rel);
-                        let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-                        if is_file && (cfg.include_hidden || !hidden) {
-                            let raw = path.to_string_lossy();
-                            let display = raw.strip_prefix("./").unwrap_or(&raw);
-                            let found = scan_candidate(
-                                &path,
-                                display,
-                                cfg.scan_archives,
-                                false,
-                                engine,
-                                cfg,
-                                &counters,
-                            );
-                            if !found.is_empty() {
-                                results.lock().unwrap().extend(found);
-                            }
-                        }
+            let seen_tracked = seen_tracked.into_inner().unwrap();
+            for (path, rel) in &tracked_entries {
+                if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                    break;
+                }
+                if seen_tracked.contains(path) {
+                    continue;
+                }
+                let hidden = rel
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+                let is_file = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+                if is_file && (cfg.include_hidden || !hidden) {
+                    let raw = path.to_string_lossy();
+                    let display = raw.strip_prefix("./").unwrap_or(&raw);
+                    let found = scan_candidate(
+                        path,
+                        display,
+                        cfg.scan_archives,
+                        false,
+                        engine,
+                        cfg,
+                        &counters,
+                    );
+                    if !found.is_empty() {
+                        results.lock().unwrap().extend(found);
                     }
                 }
             }
@@ -1603,8 +1762,7 @@ pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) ->
     let baselined_count = cfg.apply_baseline(&mut findings);
 
     let mut unscanned = counters.unscanned.into_inner().unwrap();
-    unscanned.sort_by(|a, b| a.path.cmp(&b.path));
-    unscanned.dedup();
+    sort_and_dedup_unscanned(&mut unscanned);
 
     let stats = ScanStats {
         files_scanned: counters.files_scanned.load(Ordering::Relaxed),
@@ -1644,6 +1802,11 @@ fn record_walk_error(e: &ignore::Error, target: &Path, c: &Counters) {
     };
     let shown = path.strip_prefix(target).unwrap_or(&path);
     c.not_scanned(&shown.to_string_lossy(), unreadable(io));
+}
+
+fn sort_and_dedup_unscanned(unscanned: &mut Vec<Unscanned>) {
+    unscanned.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.reason.cmp(&b.reason)));
+    unscanned.dedup();
 }
 
 pub fn sort_and_dedup_findings(findings: &mut Vec<Finding>) {

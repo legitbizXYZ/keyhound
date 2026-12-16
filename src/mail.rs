@@ -8,9 +8,12 @@
 //! is on. Mailboxes are streamed one message at a time, so their size is not
 //! limited by `--max-file-size`.
 
-use crate::archive::{detect_archive_kind, scan_archive_bytes, ArchiveScanResult};
+use crate::archive::{
+    detect_archive_kind, scan_archive_bytes_with_decompress_budget, ArchiveScanResult,
+    GZIP_EXPANSION_FACTOR,
+};
 use crate::filter::{decode_text, is_default_skipped_path};
-use crate::model::{Finding, Unscanned};
+use crate::model::{content_digest, Finding, Unscanned};
 use crate::rules::RuleEngine;
 use crate::scanner::{is_text, scan_text, too_large, ScanConfig};
 use std::collections::{HashMap, HashSet};
@@ -98,14 +101,14 @@ pub fn scan_mail_reader<R: Read>(
     cfg: &ScanConfig,
     depth: usize,
 ) -> MailScanResult {
-    scan_mail_reader_nested(reader, display_path, engine, cfg, depth, 0, None)
+    scan_mail_reader_nested(reader, display_path, engine, cfg, depth, 0, None, None)
 }
 
 /// Like [`scan_mail_reader`], tracking MIME nesting depth and archive nesting
 /// depth independently so zip/tar attachments inside forwarded or nested
 /// multipart emails are not falsely capped by `archive::MAX_NESTING_DEPTH`.
-/// When `shared_budget` is `Some`, decoded parts share the enclosing container's
-/// decompression budget.
+/// When `shared_budget` / `shared_decompress` are `Some`, decoded parts share the
+/// enclosing container's budgets.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_mail_reader_nested<R: Read>(
     reader: R,
@@ -115,6 +118,7 @@ pub(crate) fn scan_mail_reader_nested<R: Read>(
     mime_depth: usize,
     archive_depth: usize,
     mut shared_budget: Option<&mut u64>,
+    mut shared_decompress: Option<&mut u64>,
 ) -> MailScanResult {
     let mut reader = BufReader::with_capacity(256 * 1024, reader);
     let mut res = MailScanResult::default();
@@ -128,46 +132,66 @@ pub(crate) fn scan_mail_reader_nested<R: Read>(
     let mut prev_blank = true;
     let mut truncated = false;
     let mut msg_started = false;
+    let is_emlx = Path::new(display_path.rsplit("::").next().unwrap_or(display_path))
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("emlx"));
+    let mut in_continuation = false;
     let mut msg_index = 0usize;
     let mut emlx_remaining: Option<u64> = None;
 
     loop {
-        if emlx_remaining == Some(0) {
+        if emlx_remaining == Some(0) || cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
             break;
         }
-        let line_cut = match read_line_capped(&mut reader, &mut line, cap) {
-            Ok((0, _)) => break,
-            Ok((n, cut)) => {
-                res.bytes_scanned += n;
-                cut
+        let read_res = match emlx_remaining {
+            Some(rem) => read_line_capped(&mut reader.by_ref().take(rem), &mut line, cap),
+            None => read_line_capped(&mut reader, &mut line, cap),
+        };
+        let lr = match read_res {
+            Ok(lr) if lr.bytes == 0 => break,
+            Ok(lr) => {
+                res.bytes_scanned += lr.bytes;
+                if let Some(ref mut rem) = emlx_remaining {
+                    *rem = rem.saturating_sub(lr.bytes);
+                }
+                lr
             }
             Err(e) => {
                 res.not_scanned(display_path, format!("unreadable after line {line_no}: {e}"));
                 break;
             }
         };
+        if in_continuation {
+            // Draining the remainder of an oversized line already truncated earlier:
+            // do not bump `line_no` or treat mid-line bytes as an mbox `From ` separator.
+            in_continuation = !lr.saw_nl;
+            continue;
+        }
         line_no += 1;
+        in_continuation = !lr.saw_nl;
+        let line_cut = lr.cut;
 
         let content = trim_cr(strip_lf(&line));
         if line_no == 1 {
             if line.starts_with(b"From ") {
                 is_mbox = true;
-            } else if !content.is_empty() && content.iter().all(u8::is_ascii_digit) {
-                // Apple Mail `.emlx`: the first line is the message byte count.
-                emlx_remaining = std::str::from_utf8(content)
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok());
-                msg_start_line = 2;
-                continue;
-            }
-        }
-
-        if let Some(ref mut rem) = emlx_remaining {
-            if (line.len() as u64) >= *rem {
-                line.truncate(*rem as usize);
-                *rem = 0;
-            } else {
-                *rem -= line.len() as u64;
+            } else if is_emlx {
+                // Apple Mail `.emlx`: line 1 is the message byte count (often space-padded).
+                let count_bytes = content.trim_ascii();
+                if !line_cut
+                    && !count_bytes.is_empty()
+                    && count_bytes.iter().all(u8::is_ascii_digit)
+                {
+                    if let Some(n) = std::str::from_utf8(count_bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        emlx_remaining = Some(n);
+                        msg_start_line = 2;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -186,6 +210,7 @@ pub(crate) fn scan_mail_reader_nested<R: Read>(
                 mime_depth,
                 archive_depth,
                 shared_budget.as_deref_mut(),
+                shared_decompress.as_deref_mut(),
                 &mut res,
             );
             msg.clear();
@@ -221,24 +246,35 @@ pub(crate) fn scan_mail_reader_nested<R: Read>(
             mime_depth,
             archive_depth,
             shared_budget,
+            shared_decompress,
             &mut res,
         );
     }
     res
 }
 
+struct LineRead {
+    bytes: u64,
+    cut: bool,
+    saw_nl: bool,
+}
+
 /// Reads one line into `line`, keeping at most `cap` bytes of it: a mailbox without line
-/// breaks must not be read into memory whole. Returns the bytes consumed and whether the
-/// line was cut.
+/// breaks must not be read into memory whole. Returns the bytes consumed, whether the
+/// line was cut, and whether a terminating `\n` (or EOF) was reached.
 fn read_line_capped<R: BufRead>(
     reader: &mut R,
     line: &mut Vec<u8>,
     cap: usize,
-) -> io::Result<(u64, bool)> {
+) -> io::Result<LineRead> {
     line.clear();
     let mut total = reader.by_ref().take(cap as u64).read_until(b'\n', line)? as u64;
     if line.last() == Some(&b'\n') || (total as usize) < cap {
-        return Ok((total, false));
+        return Ok(LineRead {
+            bytes: total,
+            cut: false,
+            saw_nl: true,
+        });
     }
     let mut rest = Vec::new();
     loop {
@@ -246,12 +282,31 @@ fn read_line_capped<R: BufRead>(
         let n = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut rest)? as u64;
         total += n;
         if n == 0 || rest.last() == Some(&b'\n') {
-            return Ok((total, true));
+            return Ok(LineRead {
+                bytes: total,
+                cut: true,
+                saw_nl: true,
+            });
         }
         if total > (cap as u64).max(1 << 20).saturating_mul(4) {
-            return Ok((total, true)); // the rest is picked up as further (dropped) lines
+            return Ok(LineRead {
+                bytes: total,
+                cut: true,
+                saw_nl: false,
+            });
         }
     }
+}
+
+/// Deduplication key within a single message. Whole-file signature rules include a
+/// digest of their body so two distinct private keys in unnamed parts are not collapsed.
+fn dedup_key(f: &Finding) -> (String, String) {
+    if f.signature_only {
+        if let Some(ref c) = f.raw_content {
+            return (f.rule_id.clone(), content_digest(c));
+        }
+    }
+    (f.rule_id.clone(), f.raw_secret.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,6 +322,7 @@ fn process_message(
     mime_depth: usize,
     archive_depth: usize,
     shared_budget: Option<&mut u64>,
+    shared_decompress: Option<&mut u64>,
     res: &mut MailScanResult,
 ) {
     res.messages += 1;
@@ -288,16 +344,10 @@ fn process_message(
     scan_text(&text, display_path, engine, cfg, &mut raw);
     let mut raw_lines: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for f in &mut raw {
-        raw_lines
-            .entry((f.rule_id.clone(), f.raw_secret.clone()))
-            .or_default()
-            .push(f.line);
+        raw_lines.entry(dedup_key(f)).or_default().push(f.line);
         f.line += start_line - 1;
     }
-    let mut seen: HashSet<(String, String)> = raw
-        .iter()
-        .map(|f| (f.rule_id.clone(), f.raw_secret.clone()))
-        .collect();
+    let mut seen: HashSet<(String, String)> = raw.iter().map(dedup_key).collect();
     res.findings.extend(raw);
 
     if mime_depth >= MAX_MIME_DEPTH {
@@ -307,16 +357,20 @@ fn process_message(
     // 2. Decoded pass: base64 / quoted-printable parts and attachments.
     let mut local_budget = cfg.max_archive_bytes;
     let budget = shared_budget.unwrap_or(&mut local_budget);
+    let mut local_decompress = (*budget).saturating_mul(GZIP_EXPANSION_FACTOR);
+    let decompress_budget = shared_decompress.unwrap_or(&mut local_decompress);
     let mut walker = Walker {
         engine,
         cfg,
         budget,
+        decompress_budget,
         part_counter: 0,
         archive_depth,
         msg_path: &msg_path,
         msg,
         raw_lines: &raw_lines,
         depth_reported: false,
+        budget_reported: false,
         res,
         seen: &mut seen,
     };
@@ -327,6 +381,7 @@ struct Walker<'a> {
     engine: &'a RuleEngine,
     cfg: &'a ScanConfig,
     budget: &'a mut u64,
+    decompress_budget: &'a mut u64,
     part_counter: usize,
     archive_depth: usize,
     msg_path: &'a str,
@@ -334,22 +389,30 @@ struct Walker<'a> {
     msg: &'a [u8],
     raw_lines: &'a HashMap<(String, String), Vec<usize>>,
     depth_reported: bool,
+    budget_reported: bool,
     res: &'a mut MailScanResult,
-    /// `(rule_id, value)` pairs already reported in inline/raw parts of this message.
+    /// `(rule_id, value_or_digest)` pairs already reported in inline/raw parts of this message.
     seen: &'a mut HashSet<(String, String)>,
 }
 
 impl Walker<'_> {
+    fn report_budget_exhausted(&mut self, entity: &[u8]) {
+        if !self.budget_reported && !trim_ascii_ws(entity).is_empty() {
+            self.budget_reported = true;
+            self.res
+                .not_scanned(self.msg_path, "over --max-archive-size, remaining parts not read");
+        }
+    }
+
     fn walk_entity(&mut self, entity: &[u8], depth: usize) {
-        if depth >= MAX_MIME_DEPTH || *self.budget == 0 {
+        if self.cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+            return;
+        }
+        if depth >= MAX_MIME_DEPTH {
             if !self.depth_reported && !trim_ascii_ws(entity).is_empty() {
                 self.depth_reported = true;
-                let reason = if *self.budget == 0 {
-                    "over --max-archive-size, remaining parts not read"
-                } else {
-                    "nested too deep, inner parts not decoded"
-                };
-                self.res.not_scanned(self.msg_path, reason);
+                self.res
+                    .not_scanned(self.msg_path, "nested too deep, inner parts not decoded");
             }
             return;
         }
@@ -366,14 +429,54 @@ impl Walker<'_> {
         }
 
         if h.content_type == "message/rfc822" || h.content_type == "message/global" {
-            match decode_body(body, &h.transfer_encoding) {
-                Some(inner) => {
-                    self.part_counter += 1;
-                    let name = h
-                        .filename
-                        .clone()
-                        .map(|n| n.replace("::", "_"))
-                        .unwrap_or_else(|| format!("part-{}.eml", self.part_counter));
+            let is_encoded = matches!(h.transfer_encoding.as_str(), "base64" | "quoted-printable");
+            if is_encoded {
+                self.part_counter += 1;
+                let is_named = h.filename.is_some();
+                let name = h
+                    .filename
+                    .clone()
+                    .map(|n| n.replace("::", "_"))
+                    .unwrap_or_else(|| format!("part-{}.eml", self.part_counter));
+                let part_path = format!("{}::{}", self.msg_path, name);
+                let by_name = self.cfg.allowlist.is_path_allowed(&name);
+                if by_name {
+                    self.cfg.tally_allowed_path(&part_path);
+                }
+                if by_name || self.cfg.is_path_allowed(&part_path) {
+                    self.res.parts_skipped += 1;
+                    return;
+                }
+                if *self.budget == 0 {
+                    self.report_budget_exhausted(body);
+                    return;
+                }
+                let inner = decode_body(body, &h.transfer_encoding).unwrap_or_default();
+                let len = inner.len() as u64;
+                if len > *self.budget {
+                    self.res.not_scanned(&part_path, "over --max-archive-size");
+                    *self.budget = 0;
+                    return;
+                }
+                *self.budget -= len;
+                let sub = scan_mail_reader_nested(
+                    &inner[..],
+                    &part_path,
+                    self.engine,
+                    self.cfg,
+                    depth + 1,
+                    self.archive_depth,
+                    Some(self.budget),
+                    Some(self.decompress_budget),
+                );
+                self.res.messages += sub.messages;
+                self.res.parts_scanned += sub.parts_scanned;
+                self.res.parts_skipped += sub.parts_skipped;
+                self.res.unscanned.extend(sub.unscanned);
+                self.push_findings(sub.findings, body, is_named);
+            } else {
+                if let Some(ref raw_name) = h.filename {
+                    let name = raw_name.replace("::", "_");
                     let part_path = format!("{}::{}", self.msg_path, name);
                     let by_name = self.cfg.allowlist.is_path_allowed(&name);
                     if by_name {
@@ -383,29 +486,8 @@ impl Walker<'_> {
                         self.res.parts_skipped += 1;
                         return;
                     }
-                    let len = inner.len() as u64;
-                    if len > *self.budget {
-                        self.res.not_scanned(&part_path, "over --max-archive-size");
-                        *self.budget = 0;
-                        return;
-                    }
-                    *self.budget -= len;
-                    let sub = scan_mail_reader_nested(
-                        &inner[..],
-                        &part_path,
-                        self.engine,
-                        self.cfg,
-                        depth + 1,
-                        self.archive_depth,
-                        Some(self.budget),
-                    );
-                    self.res.messages += sub.messages;
-                    self.res.parts_scanned += sub.parts_scanned;
-                    self.res.parts_skipped += sub.parts_skipped;
-                    self.res.unscanned.extend(sub.unscanned);
-                    self.res.findings.extend(sub.findings);
                 }
-                None => self.walk_entity(body, depth + 1),
+                self.walk_entity(body, depth + 1);
             }
             return;
         }
@@ -430,7 +512,8 @@ impl Walker<'_> {
             return;
         }
         let media = h.content_type.split('/').next().unwrap_or("");
-        if matches!(media, "image" | "audio" | "video" | "font")
+        let is_svg = h.content_type == "image/svg+xml";
+        if (matches!(media, "image" | "audio" | "video" | "font") && !is_svg)
             || (!is_archive
                 && !self.cfg.skip_default_excludes
                 && is_default_skipped_path(Path::new(&name)))
@@ -439,16 +522,13 @@ impl Walker<'_> {
             return;
         }
 
-        let decoded = decode_body(body, &h.transfer_encoding);
+        let is_encoded = matches!(h.transfer_encoding.as_str(), "base64" | "quoted-printable");
         let is_nested_mail = is_mail_path(Path::new(&name));
-
         // Unencoded text parts were already covered by the raw pass; only
         // unencoded *attachments* that need unpacking (archives, .eml) remain.
-        let data: &[u8] = match decoded.as_deref() {
-            Some(d) => d,
-            None if is_archive || is_nested_mail => body,
-            None => return,
-        };
+        if !is_encoded && !is_archive && !is_nested_mail {
+            return;
+        }
 
         let part_path = format!("{}::{}", self.msg_path, name);
         let by_name = self.cfg.allowlist.is_path_allowed(&name);
@@ -459,6 +539,13 @@ impl Walker<'_> {
             self.res.parts_skipped += 1;
             return;
         }
+        if *self.budget == 0 {
+            self.report_budget_exhausted(body);
+            return;
+        }
+
+        let decoded = decode_body(body, &h.transfer_encoding);
+        let data: &[u8] = decoded.as_deref().unwrap_or(body);
         let len = data.len() as u64;
         if len > *self.budget {
             self.res.not_scanned(&part_path, "over --max-archive-size");
@@ -470,7 +557,7 @@ impl Walker<'_> {
         let mut found = Vec::new();
         if let Some(kind) = detect_archive_kind(Path::new(&name)) {
             let mut sub = ArchiveScanResult::default();
-            scan_archive_bytes(
+            scan_archive_bytes_with_decompress_budget(
                 data,
                 kind,
                 &part_path,
@@ -478,6 +565,7 @@ impl Walker<'_> {
                 self.cfg,
                 self.archive_depth,
                 self.budget,
+                self.decompress_budget,
                 &mut sub,
             );
             self.res.parts_scanned += sub.entries_scanned;
@@ -494,6 +582,7 @@ impl Walker<'_> {
                 depth + 1,
                 self.archive_depth,
                 Some(self.budget),
+                Some(self.decompress_budget),
             );
             self.res.messages += sub.messages;
             self.res.parts_scanned += sub.parts_scanned;
@@ -520,16 +609,22 @@ impl Walker<'_> {
             }
         }
 
+        self.push_findings(found, body, is_named_attachment);
+    }
+
+    fn push_findings(&mut self, found: Vec<Finding>, body: &[u8], is_named_attachment: bool) {
         let own_lines = self.lines_of(body);
         for f in found {
-            let key = (f.rule_id.clone(), f.raw_secret.clone());
+            let key = dedup_key(&f);
             // Distinct named attachments (e.g. two keystores, two private keys, or
             // an attachment whose PEM header was also mentioned in the email body)
             // are independent files and must not suppress each other. Only what the raw
             // pass saw in this very part is the same occurrence.
             let is_new = if is_named_attachment {
                 !own_lines.as_ref().is_some_and(|lines| {
-                    self.raw_lines.get(&key).is_some_and(|l| l.iter().any(|n| lines.contains(n)))
+                    self.raw_lines
+                        .get(&key)
+                        .is_some_and(|l| l.iter().any(|n| lines.contains(n)))
                 })
             } else {
                 self.seen.insert(key)
@@ -560,6 +655,7 @@ fn subtype_extension(content_type: &str) -> &'static str {
         "text/csv" => ".csv",
         "application/json" => ".json",
         "application/xml" | "text/xml" => ".xml",
+        "image/svg+xml" => ".svg",
         _ => "",
     }
 }
@@ -644,7 +740,9 @@ fn extract_rfc2231_param(params: &[(String, String)], base: &str) -> Option<Stri
     }
     if !segments.is_empty() {
         segments.sort_by_key(|(idx, _, _)| *idx);
-        let mut out = String::new();
+        // Decode percent escapes into one byte buffer before converting to UTF-8 so a
+        // multi-byte sequence split across continuation segments stays intact.
+        let mut bytes: Vec<u8> = Vec::new();
         for (idx, encoded, val) in segments {
             if encoded {
                 let raw = if idx == 0 {
@@ -652,12 +750,12 @@ fn extract_rfc2231_param(params: &[(String, String)], base: &str) -> Option<Stri
                 } else {
                     val
                 };
-                out.push_str(&decode_percent_value(raw));
+                decode_percent_bytes(raw, &mut bytes);
             } else {
-                out.push_str(val);
+                bytes.extend_from_slice(val.as_bytes());
             }
         }
-        return Some(out);
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     params
@@ -676,8 +774,13 @@ fn strip_rfc2231_charset(value: &str) -> &str {
 
 /// Decodes `%XX` byte escapes into UTF-8 text (`my%20key.env` -> `my key.env`).
 fn decode_percent_value(encoded: &str) -> String {
+    let mut out = Vec::with_capacity(encoded.len());
+    decode_percent_bytes(encoded, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_percent_bytes(encoded: &str, out: &mut Vec<u8>) {
     let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -690,7 +793,6 @@ fn decode_percent_value(encoded: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Unfolded `(lowercased name, value)` pairs from a header block.

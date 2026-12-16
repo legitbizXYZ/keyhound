@@ -1,7 +1,9 @@
 use crate::filter::{decode_text, is_default_skipped_path};
-use crate::model::{CommitInfo, Finding, ScanReport, ScanStats, Unscanned};
+use crate::model::{CommitInfo, Finding, RuleCategory, ScanReport, ScanStats, Unscanned};
 use crate::rules::RuleEngine;
-use crate::scanner::{redact_text, scan_buffer, sort_and_dedup_findings, ScanConfig};
+use crate::scanner::{
+    is_text, redact_text, scan_buffer, sort_and_dedup_findings, too_large, ScanConfig, SNIFF_LEN,
+};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -453,6 +455,7 @@ struct StreamResult {
     /// Files git shows no diff for because they look binary.
     binary: Vec<BinaryFile>,
     files: HashSet<String>,
+    unscanned: Vec<Unscanned>,
 }
 
 /// A file added or changed in a commit (or staged) that git considers binary. UTF-16
@@ -528,6 +531,33 @@ impl PendingLines {
 
 /// How much of a full batch is scanned again with the next one.
 const KEPT_TAIL: usize = 8 * 1024;
+/// Most bytes retained from a single diff line so a huge single-line blob cannot OOM.
+const MAX_DIFF_LINE: usize = 64 * 1024 * 1024;
+/// Most oversized git blobs sniffed individually for UTF-16 per scan.
+const MAX_OVERSIZED_SNIFFS: usize = 64;
+
+/// Reads one `\n`-terminated line into `buf`, keeping at most `cap` bytes and draining
+/// any remainder without growing `buf`. Returns `(total_bytes_consumed, truncated)`.
+fn read_diff_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<(u64, bool)> {
+    buf.clear();
+    let mut total = reader.by_ref().take(cap as u64).read_until(b'\n', buf)? as u64;
+    if buf.last() == Some(&b'\n') || (total as usize) < cap {
+        return Ok((total, false));
+    }
+    let mut scratch = Vec::new();
+    loop {
+        scratch.clear();
+        let n = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut scratch)? as u64;
+        total += n;
+        if n == 0 || scratch.last() == Some(&b'\n') {
+            return Ok((total, true));
+        }
+    }
+}
 
 /// Parses a `git log -p` / `git diff` stream and scans every added line.
 fn scan_diff_stream<R: Read>(
@@ -550,6 +580,12 @@ fn scan_diff_stream<R: Read>(
     let mut in_file_header = staged;
     // True between a commit header and its first diff, where the message is.
     let mut in_message = false;
+    // True inside a 2-parent combined diff (`diff --cc` during an unresolved merge).
+    let mut in_combined = false;
+    let mut truncated_current = false;
+    // 1-based lines in the current commit message that are `*-by:` trailers: PII on
+    // those lines is suppressed while secret rules still apply.
+    let mut trailer_lines: HashSet<usize> = HashSet::new();
     let mut git_path: Option<String> = None;
     let mut new_oid = String::new();
     let mut pending = PendingLines::default();
@@ -564,6 +600,20 @@ fn scan_diff_stream<R: Read>(
                 cfg,
                 &mut res.findings,
             );
+            if current_file == COMMIT_MESSAGE && !trailer_lines.is_empty() {
+                let mut i = before;
+                while i < res.findings.len() {
+                    let f = &res.findings[i];
+                    if f.category == RuleCategory::Pii && trailer_lines.contains(&f.line) {
+                        res.findings.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if !$more_follows {
+                trailer_lines.clear();
+            }
             if let Some(p) = &cfg.progress {
                 if res.findings.len() > before {
                     p.record_findings(&res.findings[before..]);
@@ -574,14 +624,16 @@ fn scan_diff_stream<R: Read>(
 
     let mut raw_buf: Vec<u8> = Vec::with_capacity(1024);
     loop {
-        raw_buf.clear();
-        let n = reader.read_until(b'\n', &mut raw_buf)?;
+        if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+            bail!("scan cancelled");
+        }
+        let (n, line_truncated) = read_diff_line_capped(&mut reader, &mut raw_buf, MAX_DIFF_LINE)?;
         if n == 0 {
             break;
         }
-        res.bytes += n as u64;
+        res.bytes += n;
         if let Some(p) = &cfg.progress {
-            p.bytes_scanned.fetch_add(n as u64, Ordering::Relaxed);
+            p.bytes_scanned.fetch_add(n, Ordering::Relaxed);
         }
 
         while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
@@ -591,8 +643,32 @@ fn scan_diff_stream<R: Read>(
 
         // Fast path: added content is by far the most common line kind.
         if !in_file_header {
-            if let Some(added) = line.strip_prefix('+') {
+            let added = if in_combined {
+                let b = line.as_bytes();
+                if b.len() >= 2 && matches!(b[0], b'+' | b' ' | b'-') && matches!(b[1], b'+' | b' ' | b'-') {
+                    if b[0] == b'-' || b[1] == b'-' {
+                        continue;
+                    } else if b[0] == b'+' || b[1] == b'+' {
+                        Some(&line[2..])
+                    } else {
+                        current_line = current_line.saturating_add(1);
+                        continue;
+                    }
+                } else {
+                    None
+                }
+            } else {
+                line.strip_prefix('+')
+            };
+            if let Some(added) = added {
                 if !skip_current_file {
+                    if line_truncated && !truncated_current {
+                        truncated_current = true;
+                        res.unscanned.push(Unscanned {
+                            path: current_file.clone(),
+                            reason: "line exceeds 64 MiB limit, truncated".into(),
+                        });
+                    }
                     pending.push(added, current_line);
                     // Keep memory bounded on huge committed dumps / generated files.
                     if pending.text.len() >= flush_limit {
@@ -629,12 +705,17 @@ fn scan_diff_stream<R: Read>(
             current_line = 1;
             in_message = true;
             in_file_header = false;
+            in_combined = false;
+            truncated_current = false;
             continue;
         }
 
         if in_message {
             if let Some(text) = line.strip_prefix(' ') {
-                if !skip_current_file && !is_trailer(text) {
+                if !skip_current_file {
+                    if is_trailer(text) {
+                        trailer_lines.insert(current_line);
+                    }
                     pending.push(text, current_line);
                 }
                 current_line += 1;
@@ -644,10 +725,12 @@ fn scan_diff_stream<R: Read>(
 
         if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
             flush!(false);
+            in_combined = line.starts_with("diff --cc ");
             git_path = line.strip_prefix("diff --git ").and_then(diff_git_path);
             new_oid.clear();
             in_message = false;
             in_file_header = true;
+            truncated_current = false;
             current_file.clear();
             skip_current_file = true;
             continue;
@@ -657,10 +740,12 @@ fn scan_diff_stream<R: Read>(
             if let Some(rest) = line.strip_prefix("+++ ") {
                 match parse_new_file_header(rest) {
                     Some(path) => {
-                        res.files.insert(path.clone());
                         skip_current_file = cfg.is_path_allowed(&path)
                             || (!cfg.skip_default_excludes
                                 && is_default_skipped_path(Path::new(&path)));
+                        if !skip_current_file {
+                            res.files.insert(path.clone());
+                        }
                         current_file = path;
                     }
                     None => {
@@ -680,7 +765,6 @@ fn scan_diff_stream<R: Read>(
                 } else if line.starts_with("Binary files ") {
                     let deleted = new_oid.bytes().all(|b| b == b'0');
                     if let Some(path) = git_path.take().filter(|_| !deleted) {
-                        res.files.insert(path.clone());
                         res.binary.push(BinaryFile {
                             path,
                             oid: std::mem::take(&mut new_oid),
@@ -710,6 +794,7 @@ const BINARY_BUDGET: u64 = 512 * 1024 * 1024;
 #[derive(Default)]
 struct BinaryResult {
     findings: Vec<Finding>,
+    scanned: HashSet<String>,
     skipped: usize,
     unscanned: Vec<Unscanned>,
 }
@@ -765,9 +850,13 @@ fn scan_binary_files(
         Ok(())
     })?;
     let mut budget = BINARY_BUDGET;
+    let mut sniffs = 0usize;
     let mut selected = Vec::new();
     let mut selected_extras = Vec::new();
     for ((file, extras), size) in wanted.into_iter().zip(extra_commits).zip(sizes) {
+        if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+            bail!("scan cancelled");
+        }
         if size <= cfg.max_file_size && size <= budget {
             budget -= size;
             selected.push(file);
@@ -777,16 +866,40 @@ fn scan_binary_files(
                 path: file.path,
                 reason: "binary file not read".into(),
             });
+        } else if sniffs < MAX_OVERSIZED_SNIFFS {
+            sniffs += 1;
+            match sniff_blob(repo, &file.oid) {
+                BlobKind::Text => res.unscanned.push(Unscanned {
+                    path: file.path,
+                    reason: too_large(size),
+                }),
+                BlobKind::Binary => res.skipped += 1,
+                BlobKind::Unreadable => res.unscanned.push(Unscanned {
+                    path: file.path,
+                    reason: "binary file not read".into(),
+                }),
+            }
         } else {
-            res.skipped += 1;
+            res.unscanned.push(Unscanned {
+                path: file.path,
+                reason: "binary file not read".into(),
+            });
         }
     }
 
     cat_file(repo, "--batch", &selected, |reader| {
         let mut buf = Vec::new();
         for (file, extras) in selected.iter().zip(&selected_extras) {
+            if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "scan cancelled"));
+            }
             let mut header = String::new();
-            reader.read_line(&mut header)?;
+            if reader.read_line(&mut header)? == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "git cat-file exited early",
+                ));
+            }
             let size = header.trim().rsplit(' ').next().and_then(|s| s.parse::<u64>().ok());
             let Some(size) = size else {
                 res.skipped += 1;
@@ -797,6 +910,7 @@ fn scan_binary_files(
             reader.read_exact(&mut [0])?; // newline after the object
             match decode_text(&buf) {
                 Some(text) => {
+                    res.scanned.insert(file.path.clone());
                     let mut found = Vec::new();
                     scan_buffer(
                         &text,
@@ -868,8 +982,53 @@ fn cat_file(
         read(&mut reader)
         // Dropping the reader closes the pipe, so git cannot keep the writer waiting.
     });
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .context("failed to wait for `git cat-file`")?;
+    result.context("failed to read objects from git")?;
+    if !status.success() {
+        bail!("git cat-file failed (exit {status})");
+    }
+    Ok(())
+}
+
+enum BlobKind {
+    Text,
+    Binary,
+    Unreadable,
+}
+
+/// Reads the first [`SNIFF_LEN`] bytes of an oversized (non-empty) blob to distinguish
+/// UTF-16/text from true binary data, without masking unreadable/missing promisor blobs.
+fn sniff_blob(repo: &Repo, oid: &str) -> BlobKind {
+    let Ok(mut child) = repo
+        .command()
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["cat-file", "blob", oid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BlobKind::Unreadable;
+    };
+    let mut head = Vec::with_capacity(SNIFF_LEN as usize);
+    let read_ok = match child.stdout.take() {
+        Some(stdout) => stdout.take(SNIFF_LEN).read_to_end(&mut head).is_ok(),
+        None => false,
+    };
+    let _ = child.kill();
     let _ = child.wait();
-    result.context("failed to read objects from git")
+    if !read_ok || head.is_empty() {
+        BlobKind::Unreadable
+    } else if is_text(&head) {
+        BlobKind::Text
+    } else {
+        BlobKind::Binary
+    }
 }
 
 
@@ -952,6 +1111,9 @@ fn run_worker(
         scope.spawn(move || {
             let mut in_flight = 0usize;
             loop {
+                if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+                    break;
+                }
                 if in_flight > WORKER_IN_FLIGHT {
                     if ack_rx.recv().is_err() {
                         break; // reader finished early (error)
@@ -1050,6 +1212,7 @@ pub fn scan_git(
                 merged.bytes += r.bytes;
                 merged.binary.extend(r.binary);
                 merged.files.extend(r.files);
+                merged.unscanned.extend(r.unscanned);
                 merged.findings.extend(r.findings);
             }
             merged.findings.sort_by_key(|f| {
@@ -1079,6 +1242,7 @@ pub fn scan_git(
     let mut findings: Vec<Finding> = Vec::new();
     let mut hits: Vec<Finding> = Vec::new();
     let mut binary: Vec<BinaryFile> = Vec::new();
+    let mut unscanned: Vec<Unscanned> = Vec::new();
     // Chunks are contiguous and processed results are kept in chunk order, so this
     // walk is oldest-first across the whole history.
     for r in results {
@@ -1086,9 +1250,14 @@ pub fn scan_git(
         bytes_scanned += r.bytes;
         files_seen.extend(r.files);
         binary.extend(r.binary);
+        unscanned.extend(r.unscanned);
         hits.extend(r.findings);
     }
     let binary = scan_binary_files(&repo, binary, opts.all_occurrences, engine, cfg)?;
+    files_seen.extend(binary.scanned);
+    unscanned.extend(binary.unscanned);
+    unscanned.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.reason.cmp(&b.reason)));
+    unscanned.dedup();
     if !binary.findings.is_empty() {
         // Merge by commit, oldest first (stable: order within a commit is kept).
         hits.extend(binary.findings);
@@ -1121,7 +1290,7 @@ pub fn scan_git(
         baselined_count,
         suppressed_count: cfg.tally.suppressed(),
         allowlisted_count: cfg.tally.allowlisted(),
-        unscanned: binary.unscanned,
+        unscanned,
         duration_ms: start.elapsed().as_millis(),
     };
 
@@ -1171,5 +1340,50 @@ mod tests {
             Some("my cfg \u{e9} \"q\".env")
         );
         assert_eq!(parse_new_file_header("b/with space.env\t").as_deref(), Some("with space.env"));
+    }
+
+    #[test]
+    fn test_combined_diff_cc_scans_added_lines_and_keeps_line_numbers() {
+        let tok1 = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
+        let tok2 = format!("{}{}", "ghp_", "8zA1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tU1vW");
+        let diff = format!(
+            "diff --cc secrets.env\n\
+             index 1111111,2222222..3333333\n\
+             --- a/secrets.env\n\
+             +++ b/secrets.env\n\
+             @@@ -1,2 -1,2 +10,3 @@@\n\
+             \x20\x20ok=1\n\
+             - removed=1\n\
+             \x20+A={tok1}\n\
+             ++B={tok2}\n"
+        );
+        let engine = RuleEngine::build(false, vec![]).unwrap();
+        let cfg = ScanConfig::default();
+        let mut commits = 0usize;
+        let res = scan_diff_stream(diff.as_bytes(), true, &engine, &cfg, &mut || commits += 1)
+            .unwrap();
+        assert_eq!(res.findings.len(), 2, "{:?}", res.findings);
+        assert_eq!(res.findings[0].path, "secrets.env");
+        assert_eq!(res.findings[0].line, 11);
+        assert_eq!(res.findings[0].raw_secret, tok1);
+        assert_eq!(res.findings[1].line, 12);
+        assert_eq!(res.findings[1].raw_secret, tok2);
+    }
+
+    #[test]
+    fn test_sniff_blob_reports_unreadable_for_missing_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::open(dir.path()).unwrap();
+        assert!(matches!(
+            sniff_blob(&repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            BlobKind::Unreadable
+        ));
     }
 }

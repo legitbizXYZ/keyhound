@@ -1,0 +1,13 @@
+keyhound (0.3.0-0kali1) kali-dev; urgency=medium
+
+  * New upstream release 0.3.0: web-root, config and CLI credential rules,
+    keyword hunts (-k), loose password matching, grep output format, quiet
+    mode, cancellable TUI scans, and git/mail/archive scanning hardening.
+
+ -- legit{biz} Research <research@legitbiz.xyz>  Wed, 16 Dec 2026 04:50:00 -0500
+
+keyhound (0.2.0-0kali1) kali-dev; urgency=medium
+
+  * Initial Debian/Kali/Parrot packaging for keyhound 0.2.0.
+
+ -- legit{biz} Research <research@legitbiz.xyz>  Tue, 15 Dec 2026 18:10:00 -0500

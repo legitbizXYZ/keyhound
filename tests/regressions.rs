@@ -805,6 +805,50 @@ fn hostile_inputs_do_not_hang_the_scanner() {
     }
 }
 
+#[test]
+fn one_more_complex_rule_keeps_scans_fast() {
+    // The per-line `RegexSet` runs on a lazy DFA; with too small a cache one more
+    // complex pattern (this one, or a custom rule like it) makes every scan ~50x slower.
+    let mut extra = keyhound::rules::builtin_secret_rules()
+        .into_iter()
+        .find(|r| r.id == "connection-string-password")
+        .unwrap();
+    extra.id = "custom-connection-string".into();
+    extra.pattern = concat!(
+        r#"(?i)(?:\b(?:server|data\s+source|host)\s*=\s*[^;\r\n]+;[^\r\n]*\b(?:pwd|password)\s*=\s*([^;'"\r\n\s]{6,120})"#,
+        r#"|\bjdbc:[a-z0-9:]+://[^\s'"]*?[;?&](?:pwd|password)=([^;&'"\r\n\s]{6,120}))"#,
+    )
+    .into();
+    let e = RuleEngine::build(true, vec![extra]).unwrap();
+    let body = "let x = foo(bar, \"baz\"); // some words, server=host;\n".repeat(10_000);
+    let t = std::time::Instant::now();
+    let mut out = Vec::new();
+    keyhound::scanner::scan_text(&body, "f", &e, &ScanConfig::default(), &mut out);
+    let took = t.elapsed().as_secs_f64();
+    assert!(took < 2.0, "{took:.1}s for {} KB", body.len() / 1024);
+}
+
+#[test]
+fn loose_passwords_and_keywords_keep_scans_fast() {
+    // Opt-in rules must not push the per-line `RegexSet` off its fast path: that
+    // made every scan with `--loose-passwords` 50-100x slower.
+    let mut extra = keyhound::rules::keyword_rules(&["password".into(), "api key".into()]);
+    extra.push(keyhound::rules::loose_password_rule());
+    let e = RuleEngine::build(true, extra).unwrap();
+    let repeat = |s: &str| s.repeat(600_000 / s.len());
+    for (what, body) in [
+        ("pem headers", repeat(&format!("-----BEGIN RSA {} KEY-----", "PRIVATE"))),
+        ("code", repeat("let x = foo(bar, \"baz\"); // some words, server=host;\n")),
+        ("config", repeat("password = summer2024\napi_key: abcdefgh1234\nuser = bob\n")),
+    ] {
+        let t = std::time::Instant::now();
+        let mut out = Vec::new();
+        keyhound::scanner::scan_text(&body, "f", &e, &ScanConfig::default(), &mut out);
+        let took = t.elapsed().as_secs_f64();
+        assert!(took < 4.0, "{what}: {took:.1}s for {} KB", body.len() / 1024);
+    }
+}
+
 // --------------------------------------------------------------------------
 // Fourth review: panics, redaction leaks, parsers, mail, git, validators
 // --------------------------------------------------------------------------
@@ -1100,4 +1144,379 @@ fn encode_b64(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
     }
     out
+}
+
+#[test]
+fn validators_and_placeholders_reject_invalid_and_keep_real_passwords() {
+    use keyhound::filter::is_likely_placeholder;
+    use keyhound::validators::{validate_email, validate_us_routing};
+
+    assert!(!validate_us_routing("000000000"));
+    assert!(validate_us_routing("000000518"));
+    assert!(validate_us_routing("021000021"));
+
+    for bad in ["a@b@c.com", "a@.com", "a@b..com", "a b@c.com", "a@c.com\n"] {
+        assert!(!validate_email(bad), "should reject {bad:?}");
+    }
+    assert!(validate_email("alice@acme.org"));
+
+    for real in ["P@ss<123>word!", "P@ss>123<word!", "$MySecretPass123"] {
+        assert!(!is_likely_placeholder(real), "should keep {real:?}");
+    }
+    for fake in ["<YOUR_KEY>", "prefix-<API_KEY>", "$MY_API_KEY"] {
+        assert!(is_likely_placeholder(fake), "should reject {fake:?}");
+    }
+}
+
+#[test]
+fn rule_fixes_quoted_conn_str_cli_case_curl_and_loose_urls() {
+    use keyhound::rules::loose_password_rule;
+
+    let f = scan_one("db.ini", "Server=db;Pwd=\"Str0ng!Pass9\";\n");
+    assert!(rule_ids(&f).contains(&"connection-string-password"), "{f:?}");
+
+    assert!(scan_one("sh.sh", "sshpass -P \"Passphrase:\" ssh host\n").is_empty());
+    assert!(scan_one("sh.sh", "mysql -P33060a db\n").is_empty());
+    for line in [
+        "curl -uadmin:Str0ng!Pass9 https://x.example\n",
+        "curl --user=admin:Str0ng!Pass9 https://x.example\n",
+        "curl -u a@acme.org:Str0ng!Pass9 https://x.example\n",
+    ] {
+        let f = scan_one("sh.sh", line);
+        assert!(rule_ids(&f).contains(&"cli-inline-password"), "{line}: {f:?}");
+    }
+
+    let loose_eng = RuleEngine::build_with_options(
+        RuleBuildOptions {
+            include_secrets: true,
+            include_pii: false,
+            include_generic: true,
+        },
+        vec![loose_password_rule()],
+    )
+    .unwrap();
+    let d = TempDir::new().unwrap();
+    fs::write(d.path().join("cfg.ini"), "password = \"https://acme.org/reset\"\n").unwrap();
+    let rep = scan_path(d.path(), &loose_eng, &ScanConfig::default()).unwrap();
+    assert!(!rule_ids(&rep.findings).contains(&"loose-password-assignment"), "{:?}", rep.findings);
+}
+
+#[test]
+fn own_report_tally_and_redacted_report_with_injected_pem() {
+    use keyhound::output::{render_report, OutputFormat};
+    use keyhound::filter::Allowlist;
+    use regex::Regex;
+
+    let d = TempDir::new().unwrap();
+    let tok = ghp();
+    fs::write(d.path().join("src.env"), format!("GH={tok}\n")).unwrap();
+    let eng = engine(false);
+    let plain_rep = scan_path(d.path(), &eng, &ScanConfig::default()).unwrap();
+    let mut plain_json = Vec::new();
+    render_report(&plain_rep, OutputFormat::Json, &[], &mut plain_json).unwrap();
+
+    // Directory with only a plaintext report whose value matches an allowlist must not inflate suppressed_count.
+    let d_plain = TempDir::new().unwrap();
+    fs::write(d_plain.path().join("keyhound-report.json"), &plain_json).unwrap();
+    let cfg = ScanConfig {
+        allowlist: Allowlist {
+            secret_patterns: vec![Regex::new(&tok).unwrap()],
+            ..Allowlist::default()
+        },
+        ..ScanConfig::default()
+    };
+    let r = scan_path(d_plain.path(), &eng, &cfg).unwrap();
+    assert!(r.findings.is_empty());
+    assert_eq!(r.stats.suppressed_count, 0, "{:?}", r.stats);
+
+    // Redacted report with an injected PEM body still reports the private key.
+    let red_cfg = ScanConfig {
+        redact: true,
+        ..ScanConfig::default()
+    };
+    let red_rep = scan_path(d.path(), &eng, &red_cfg).unwrap();
+    let mut red_val: serde_json::Value = serde_json::to_value(&red_rep).unwrap();
+    let pem = format!(
+        "{}\nMIIEaaaa1111BBBB2222CCCC3333\n{}",
+        "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    );
+    red_val["findings"][0]["description"] = serde_json::Value::String(pem);
+    let d_red = TempDir::new().unwrap();
+    fs::write(
+        d_red.path().join("redacted.json"),
+        serde_json::to_string_pretty(&red_val).unwrap(),
+    )
+    .unwrap();
+    let r = scan_path(d_red.path(), &eng, &ScanConfig::default()).unwrap();
+    assert!(rule_ids(&r.findings).contains(&"private-key-pem"), "{:?}", r.findings);
+}
+
+#[test]
+fn archive_nested_gzip_bomb_and_exact_budget_skip() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let make_tar_gz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            for &(name, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, name, data).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    };
+
+    let zeros = vec![0u8; 64 * 1024];
+    let inner = make_tar_gz(&[("pad.png", &zeros)]);
+    let names: Vec<String> = (0..10).map(|i| format!("n{i}.tar.gz")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), inner.as_slice())).collect();
+    let outer = make_tar_gz(&entries);
+
+    let d = TempDir::new().unwrap();
+    fs::write(d.path().join("bomb.tar.gz"), &outer).unwrap();
+    let cfg = ScanConfig {
+        scan_archives: true,
+        max_archive_bytes: 150 * 1024,
+        ..ScanConfig::default()
+    };
+    let r = scan_path(d.path(), &engine(false), &cfg).unwrap();
+    assert!(
+        r.stats.unscanned.iter().any(|u| u.reason.contains("--max-archive-size")),
+        "expected archive limit in unscanned, got {:?}",
+        r.stats.unscanned
+    );
+
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("ok.txt", opts).unwrap();
+        zw.write_all(&[b'a'; 100]).unwrap();
+        zw.add_directory("dir/", opts).unwrap();
+        zw.start_file("empty.txt", opts).unwrap();
+        zw.start_file("pic.png", opts).unwrap();
+        zw.write_all(&[0u8; 50]).unwrap();
+        zw.finish().unwrap();
+    }
+    let d2 = TempDir::new().unwrap();
+    fs::write(d2.path().join("exact.zip"), zip_buf.into_inner()).unwrap();
+    let cfg2 = ScanConfig {
+        scan_archives: true,
+        max_archive_bytes: 100,
+        ..ScanConfig::default()
+    };
+    let r2 = scan_path(d2.path(), &engine(false), &cfg2).unwrap();
+    assert_eq!(r2.stats.archives_scanned, 1);
+    assert!(r2.stats.unscanned.is_empty(), "{:?}", r2.stats.unscanned);
+}
+
+#[test]
+fn mail_unnamed_keys_emlx_padding_qp_rfc822_rfc2231_and_svg() {
+    let pem1 = format!(
+        "{}\nMIIEaaaa1111BBBB2222CCCC3333\n{}\n",
+        "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    );
+    let pem2 = format!(
+        "{}\nMIIEzzzz9999YYYY8888XXXX7777\n{}\n",
+        "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    );
+    let eml_keys = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --b--\r\n",
+        encode_b64(pem1.as_bytes()),
+        encode_b64(pem2.as_bytes()),
+    );
+    let f = scan_one("keys.eml", &eml_keys);
+    assert_eq!(f.len(), 2, "{f:?}");
+
+    let msg = "From: a@b\nSubject: hi\n\nclean body\n";
+    let emlx = format!("  {}\n{}<plist><string>{}</string></plist>\n", msg.len(), msg, ghp());
+    let f = scan_one("1.emlx", &emlx);
+    assert!(f.is_empty(), "trailing emlx plist should not be scanned: {f:?}");
+
+    let tok = ghp();
+    let qp_rfc822 = format!(
+        "MIME-Version: 1.0\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+         From: a@b\r\n\r\nGH={tok}\r\n"
+    );
+    let f = scan_one("fwd.eml", &qp_rfc822);
+    assert_eq!(f.len(), 1, "QP message/rfc822 should not double-report: {f:?}");
+
+    let rfc2231 = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\
+         Content-Disposition: attachment; filename*0*=utf-8''%C3; filename*1*=%A9.env\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --b--\r\n",
+        encode_b64(format!("GH={tok}\n").as_bytes()),
+    );
+    let f = scan_one("utf8.eml", &rfc2231);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].path.contains("é.env"), "path={}", f[0].path);
+
+    let svg_eml = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: image/svg+xml\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --b--\r\n",
+        encode_b64(format!("<svg>{tok}</svg>").as_bytes()),
+    );
+    assert!(scan_one("pic.eml", &svg_eml).is_empty());
+    let cfg_no_ex = ScanConfig {
+        skip_default_excludes: true,
+        ..ScanConfig::default()
+    };
+    let r = scan_with(&[("pic.eml", &svg_eml)], false, &cfg_no_ex);
+    assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
+}
+
+#[test]
+fn git_subject_redacts_password_export_and_trailer_keeps_secret() {
+    let d = TempDir::new().unwrap();
+    git(d.path(), &["init", "-q"]);
+    fs::write(d.path().join("f.txt"), "ok\n").unwrap();
+    git(d.path(), &["add", "-A"]);
+    let pw = "VaultExportSecret!99";
+    let key = aws();
+    let msg = format!(
+        "dump {{\"items\":[{{\"login\":{{\"username\":\"u\",\"password\":\"{pw}\"}}}}]}}\n\n\
+         Signed-off-by: Alice <alice@acme-corp.example> {key}\n"
+    );
+    git(d.path(), &["commit", "-q", "-m", &msg]);
+    let cfg = ScanConfig {
+        redact: true,
+        ..ScanConfig::default()
+    };
+    let r = scan_git(d.path(), &engine(true), &cfg, &GitScanOptions::default()).unwrap();
+    assert_no_leak(&r.findings, &[pw]);
+    let ids = rule_ids(&r.findings);
+    assert!(ids.contains(&"aws-access-key-id"), "{:?}", r.findings);
+    assert!(!ids.contains(&"email-address"), "{:?}", r.findings);
+}
+
+#[test]
+fn output_grep_unicode_sha_printable_block_crlf_baseline_count_and_cancel() {
+    use keyhound::model::{Baseline, CommitInfo, RuleCategory, ScanProgress, ScanStats};
+    use keyhound::output::{printable_block, render_report, OutputFormat};
+    use keyhound::scanner::scan_paths;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    assert_eq!(printable_block("a\r\nb\r\n"), "a\nb\n");
+
+    let rep = ScanReport {
+        stats: ScanStats {
+            findings_count: 1,
+            ..ScanStats::default()
+        },
+        findings: vec![Finding {
+            rule_id: "github-pat".into(),
+            category: RuleCategory::Secret,
+            description: "x".into(),
+            severity: Severity::High,
+            path: "a.env".into(),
+            line: 1,
+            column: 1,
+            secret: "ghp_****".into(),
+            redacted_secret: "ghp_****".into(),
+            raw_secret: String::new(),
+            signature_only: false,
+            line_preview: "GH=ghp_****".into(),
+            raw_preview: String::new(),
+            content: None,
+            raw_content: None,
+            entropy: 4.5,
+            fingerprint: "fp1".into(),
+            commit: Some(CommitInfo {
+                sha: "éééééééééé".into(),
+                author: "a".into(),
+                date: "2026-01-01".into(),
+                subject: "s".into(),
+                raw_subject: String::new(),
+                safe_subject: String::new(),
+            }),
+        }],
+    };
+    let mut out = Vec::new();
+    render_report(&rep, OutputFormat::Grep, &[], &mut out).unwrap();
+    let line = String::from_utf8(out).unwrap();
+    assert!(line.starts_with("ééééééé:"), "{line:?}");
+
+    let d = TempDir::new().unwrap();
+    let bp = d.path().join("base.json");
+    let mut rep2 = rep.clone();
+    let mut f2 = rep.findings[0].clone();
+    f2.fingerprint = "fp2".into();
+    rep2.findings.push(f2);
+    rep2.stats.findings_count = 2;
+    fs::write(&bp, serde_json::to_string_pretty(&rep2).unwrap()).unwrap();
+    Baseline {
+        fingerprints: ["fp1".to_string()].into_iter().collect(),
+    }
+    .save_to_path(&bp)
+    .unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&bp).unwrap()).unwrap();
+    assert_eq!(saved["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["stats"]["findings_count"], 1);
+
+    let d_cancel = TempDir::new().unwrap();
+    fs::write(d_cancel.path().join("a.env"), format!("GH={}\n", ghp())).unwrap();
+    let progress = Arc::new(ScanProgress::new());
+    progress.cancelled.store(true, Ordering::Release);
+    let cfg = ScanConfig {
+        progress: Some(progress),
+        ..ScanConfig::default()
+    };
+    let r = scan_paths(&[d_cancel.path().to_path_buf()], &engine(false), &cfg).unwrap();
+    assert_eq!(r.stats.files_scanned, 0);
+}
+
+#[test]
+fn emlx_oversized_line_stays_bounded_and_eml_ignores_leading_digit() {
+    use keyhound::mail::scan_mail_reader;
+
+    let tok = ghp();
+    let small_cfg = ScanConfig {
+        max_file_size: 64,
+        max_archive_bytes: 64,
+        ..ScanConfig::default()
+    };
+    let eng = engine(false);
+
+    // Oversized line inside an `.emlx` must not let `emlx_remaining` drift into `<plist>`.
+    let msg = format!("From: a@b\n\n{}", "x".repeat(500));
+    let header = format!("{}\n", msg.len());
+    let emlx = format!("{header}{msg}\n<plist><string>{tok}</string></plist>\n");
+    let res = scan_mail_reader(emlx.as_bytes(), "1.emlx", &eng, &small_cfg, 0);
+    assert!(res.findings.is_empty(), "{:?}", res.findings);
+    assert!(
+        res.bytes_scanned <= (header.len() + msg.len()) as u64,
+        "read past emlx boundary: {} > {}",
+        res.bytes_scanned,
+        header.len() + msg.len()
+    );
+
+    // A short `.emlx` message without a trailing newline before a huge `<plist>` line must
+    // neither read the plist nor flag the message as truncated.
+    let short_msg = "From: a@b\n\nok";
+    let short_hdr = format!("{}\n", short_msg.len());
+    let short_emlx = format!("{short_hdr}{short_msg}<plist>{}</plist>\n", "z".repeat(100_000));
+    let res2 = scan_mail_reader(short_emlx.as_bytes(), "2.emlx", &eng, &small_cfg, 0);
+    assert!(res2.findings.is_empty(), "{:?}", res2.findings);
+    assert!(res2.unscanned.is_empty(), "{:?}", res2.unscanned);
+    assert_eq!(res2.bytes_scanned, (short_hdr.len() + short_msg.len()) as u64);
+
+    // A non-`.emlx` `.eml` starting with `0\n` must still be scanned.
+    let eml = format!("0\nFrom: a@b\n\nGH={tok}\n");
+    let res3 = scan_one("0.eml", &eml);
+    assert_eq!(res3.len(), 1, "{res3:?}");
 }

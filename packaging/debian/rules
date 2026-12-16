@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+
+# Offline Debian/Kali builds require vendored crates (e.g. via `cargo vendor`
+# plus `.cargo/config.toml` pointing to the vendor directory or librust-*-dev).
+export CARGO_HOME = $(CURDIR)/debian/.cargo-home
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --offline --locked
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --release --offline --locked
+endif
+
+override_dh_auto_install:
+	install -Dm755 target/release/keyhound debian/keyhound/usr/bin/keyhound
+
+override_dh_auto_clean:
+	rm -rf target debian/.cargo-home

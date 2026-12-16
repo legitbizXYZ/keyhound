@@ -68,16 +68,16 @@ const UNREADABLE: &str = "not a readable archive";
 const MAX_NESTING_DEPTH: usize = 2;
 
 /// Multiplier over `max_archive_bytes` for the total number of bytes we are willing
-/// to *decompress* from a gzip stream, including bytes of entries that are skipped
-/// (too large / excluded). Tar entries can only be skipped by reading through them,
-/// so without this cap a small `.tar.gz` holding a huge zero-filled entry costs
-/// unbounded CPU.
-const GZIP_EXPANSION_FACTOR: u64 = 4;
+/// to *decompress* from a gzip stream (shared across nested `.tar.gz` archives and
+/// email attachments), including bytes of entries that are skipped (too large /
+/// excluded). Tar entries can only be skipped by reading through them, so without
+/// this cap a small archive holding huge zero-filled entries costs unbounded CPU.
+pub(crate) const GZIP_EXPANSION_FACTOR: u64 = 4;
 
-/// Reader that fails once more than `limit` bytes have been read.
+/// Reader that fails once a shared byte budget drops to zero and more bytes follow.
 struct CappedReader<R> {
     inner: R,
-    remaining: u64,
+    remaining: Rc<Cell<u64>>,
     exceeded: Rc<Cell<bool>>,
 }
 
@@ -86,7 +86,8 @@ impl<R: Read> Read for CappedReader<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.remaining == 0 {
+        let rem = self.remaining.get();
+        if rem == 0 {
             // Probe one byte: hitting EOF at the exact cap is valid, exceeding it is not.
             let mut probe = [0u8; 1];
             if self.inner.read(&mut probe)? == 0 {
@@ -95,9 +96,9 @@ impl<R: Read> Read for CappedReader<R> {
             self.exceeded.set(true);
             return Err(io::Error::other("archive decompression limit exceeded"));
         }
-        let max = buf.len().min(self.remaining.min(usize::MAX as u64) as usize);
+        let max = buf.len().min(rem.min(usize::MAX as u64) as usize);
         let n = self.inner.read(&mut buf[..max])?;
-        self.remaining -= n as u64;
+        self.remaining.set(rem - n as u64);
         Ok(n)
     }
 }
@@ -118,6 +119,7 @@ pub fn scan_archive(
     })?;
     let mut result = ArchiveScanResult::default();
     let mut budget = cfg.max_archive_bytes;
+    let decompress_budget = Rc::new(Cell::new(budget.saturating_mul(GZIP_EXPANSION_FACTOR)));
     scan_archive_reader(
         BufReader::with_capacity(64 * 1024, file),
         kind,
@@ -126,6 +128,7 @@ pub fn scan_archive(
         cfg,
         0,
         &mut budget,
+        &decompress_budget,
         &mut result,
     )
     .ok_or(UNREADABLE)?;
@@ -144,13 +147,53 @@ pub fn scan_archive_bytes(
     budget: &mut u64,
     result: &mut ArchiveScanResult,
 ) {
+    let mut decompress_budget = (*budget).saturating_mul(GZIP_EXPANSION_FACTOR);
+    scan_archive_bytes_with_decompress_budget(
+        data,
+        kind,
+        display_path,
+        engine,
+        cfg,
+        depth,
+        budget,
+        &mut decompress_budget,
+        result,
+    );
+}
+
+/// Like [`scan_archive_bytes`], sharing a caller-owned gzip decompression cap across
+/// sibling/nested archives so multiple `.tar.gz` attachments cannot multiply the limit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_archive_bytes_with_decompress_budget(
+    data: &[u8],
+    kind: ArchiveKind,
+    display_path: &str,
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+    depth: usize,
+    budget: &mut u64,
+    decompress_budget: &mut u64,
+    result: &mut ArchiveScanResult,
+) {
     if depth > MAX_NESTING_DEPTH {
         result.not_scanned(display_path, "nested too deep");
         return;
     }
-    if scan_archive_reader(Cursor::new(data), kind, display_path, engine, cfg, depth, budget, result)
-        .is_none()
-    {
+    let cell = Rc::new(Cell::new(*decompress_budget));
+    let ok = scan_archive_reader(
+        Cursor::new(data),
+        kind,
+        display_path,
+        engine,
+        cfg,
+        depth,
+        budget,
+        &cell,
+        result,
+    )
+    .is_some();
+    *decompress_budget = cell.get();
+    if !ok {
         result.not_scanned(display_path, UNREADABLE);
     }
 }
@@ -164,25 +207,55 @@ fn scan_archive_reader<R: Read + Seek>(
     cfg: &ScanConfig,
     depth: usize,
     budget: &mut u64,
+    decompress_budget: &Rc<Cell<u64>>,
     result: &mut ArchiveScanResult,
 ) -> Option<()> {
     match kind {
         ArchiveKind::Tar => {
-            scan_tar_stream(reader, display_path, engine, cfg, depth, budget, result, &|| false)?;
+            scan_tar_stream(
+                reader,
+                display_path,
+                engine,
+                cfg,
+                depth,
+                budget,
+                decompress_budget,
+                result,
+                &|| false,
+            )?;
         }
         ArchiveKind::TarGz => {
             let exceeded = Rc::new(Cell::new(false));
             let capped = CappedReader {
                 inner: MultiGzDecoder::new(reader),
-                remaining: (*budget).saturating_mul(GZIP_EXPANSION_FACTOR),
+                remaining: Rc::clone(decompress_budget),
                 exceeded: exceeded.clone(),
             };
             let over_limit = || exceeded.get();
-            scan_tar_stream(capped, display_path, engine, cfg, depth, budget, result, &over_limit)?;
+            scan_tar_stream(
+                capped,
+                display_path,
+                engine,
+                cfg,
+                depth,
+                budget,
+                decompress_budget,
+                result,
+                &over_limit,
+            )?;
         }
         ArchiveKind::Zip => {
             let mut archive = ZipArchive::new(reader).ok()?;
-            scan_zip_archive(&mut archive, display_path, engine, cfg, depth, budget, result);
+            scan_zip_archive(
+                &mut archive,
+                display_path,
+                engine,
+                cfg,
+                depth,
+                budget,
+                decompress_budget,
+                result,
+            );
         }
     }
     Some(())
@@ -218,6 +291,7 @@ fn handle_entry(
     cfg: &ScanConfig,
     depth: usize,
     budget: &mut u64,
+    decompress_budget: &Rc<Cell<u64>>,
     result: &mut ArchiveScanResult,
 ) {
     let normalized_inner = inner_path.replace('\\', "/");
@@ -233,6 +307,7 @@ fn handle_entry(
                 cfg,
                 depth + 1,
                 budget,
+                decompress_budget,
                 result,
             )
             .is_none()
@@ -247,7 +322,18 @@ fn handle_entry(
         return;
     }
     if cfg.scan_mail && (is_mail_path(Path::new(&normalized_inner)) || looks_like_mail(buf)) {
-        let sub = scan_mail_reader_nested(buf, &full_path, engine, cfg, 0, depth + 1, Some(budget));
+        let mut db = decompress_budget.get();
+        let sub = scan_mail_reader_nested(
+            buf,
+            &full_path,
+            engine,
+            cfg,
+            0,
+            depth + 1,
+            Some(budget),
+            Some(&mut db),
+        );
+        decompress_budget.set(db);
         result.entries_scanned += 1;
         result.entries_skipped += sub.parts_skipped;
         result.bytes_scanned += buf.len() as u64;
@@ -276,6 +362,7 @@ fn scan_tar_stream<R: Read>(
     cfg: &ScanConfig,
     depth: usize,
     budget: &mut u64,
+    decompress_budget: &Rc<Cell<u64>>,
     result: &mut ArchiveScanResult,
     over_limit: &dyn Fn() -> bool,
 ) -> Option<()> {
@@ -283,8 +370,7 @@ fn scan_tar_stream<R: Read>(
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
 
     for (index, entry_res) in archive.entries().ok()?.enumerate() {
-        if *budget == 0 {
-            result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+        if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
             break;
         }
         let entry = match entry_res {
@@ -318,10 +404,19 @@ fn scan_tar_stream<R: Read>(
             result.entries_skipped += 1;
             continue;
         }
+        if *budget == 0 {
+            result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+            break;
+        }
         if declared_size > cfg.max_file_size {
             let mut head = Vec::new();
             let _ = entry.take(SNIFF_LEN).read_to_end(&mut head);
-            let nested = detect_archive_kind(Path::new(&inner_path)).is_some();
+            if over_limit() {
+                result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+                break;
+            }
+            let normalized = inner_path.replace('\\', "/");
+            let nested = detect_archive_kind(Path::new(&normalized)).is_some();
             if nested || is_text(&head) {
                 let full = format!("{display_path}::{inner_path}");
                 result.not_scanned(&full, too_large(declared_size));
@@ -331,15 +426,30 @@ fn scan_tar_stream<R: Read>(
             continue;
         }
         if let Err(reason) = read_entry(entry, cfg, budget, &mut buf) {
+            if over_limit() {
+                result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+                break;
+            }
             let full = format!("{display_path}::{inner_path}");
             result.not_scanned(&full, reason);
             continue;
         }
-        handle_entry(&buf, &inner_path, display_path, engine, cfg, depth, budget, result);
+        handle_entry(
+            &buf,
+            &inner_path,
+            display_path,
+            engine,
+            cfg,
+            depth,
+            budget,
+            decompress_budget,
+            result,
+        );
     }
     Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_zip_archive<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     display_path: &str,
@@ -347,17 +457,17 @@ fn scan_zip_archive<R: Read + Seek>(
     cfg: &ScanConfig,
     depth: usize,
     budget: &mut u64,
+    decompress_budget: &Rc<Cell<u64>>,
     result: &mut ArchiveScanResult,
 ) {
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
 
     for i in 0..archive.len() {
-        if *budget == 0 {
-            result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+        if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
             break;
         }
         let name = archive.name_for_index(i).unwrap_or("?").to_string();
-        let entry = match archive.by_index(i) {
+        let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => {
                 // Password-protected, unsupported compression, corrupt.
@@ -381,6 +491,19 @@ fn scan_zip_archive<R: Read + Seek>(
             result.entries_skipped += 1;
             continue;
         }
+        if *budget == 0 {
+            // Deflate-encoded empty entries still have a 2-byte end-of-block payload;
+            // probe one byte only when the compressed payload is tiny.
+            if declared_size == 0
+                && entry.compressed_size() <= 16
+                && matches!(entry.read(&mut [0u8; 1]), Ok(0))
+            {
+                result.entries_skipped += 1;
+                continue;
+            }
+            result.not_scanned(display_path, OVER_ARCHIVE_LIMIT);
+            break;
+        }
         if declared_size > cfg.max_file_size {
             let sniff_cap = SNIFF_LEN.min(*budget);
             let mut head = Vec::new();
@@ -401,7 +524,17 @@ fn scan_zip_archive<R: Read + Seek>(
             result.not_scanned(&full, reason);
             continue;
         }
-        handle_entry(&buf, &inner_path, display_path, engine, cfg, depth, budget, result);
+        handle_entry(
+            &buf,
+            &inner_path,
+            display_path,
+            engine,
+            cfg,
+            depth,
+            budget,
+            decompress_budget,
+            result,
+        );
     }
 }
 

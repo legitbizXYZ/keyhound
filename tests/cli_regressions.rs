@@ -1055,3 +1055,269 @@ fn config_errors_name_the_file() {
         assert!(stderr(&o).contains("keyhound.toml"), "{body}: {}", stderr(&o));
     }
 }
+
+#[test]
+fn grep_format_keyword_hunt_loose_passwords_and_quiet_mode() {
+    let d = TempDir::new().unwrap();
+    write(
+        d.path(),
+        "www/wp-config.php",
+        "<?php\ndefine('DB_PASSWORD', 'W0rdPr3ss!9');\n",
+    );
+    write(d.path(), "www/app.ini", "password = summer2024\n");
+
+    // Default scan catches PHP define() and renders grep-compatible `path:line:preview`
+    let o = kh(d.path(), &["scan", "www", "-f", "grep"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("wp-config.php:2:") && out.contains("W0rdPr3ss!9"),
+        "expected grep-style output, got:\n{out}"
+    );
+    assert!(
+        !out.contains("summer2024"),
+        "short low-entropy INI password should require --loose-passwords:\n{out}"
+    );
+
+    // --loose-passwords catches short/low-entropy INI passwords too
+    let v = json(d.path(), &["scan", "www", "--loose-passwords"]);
+    let r = rules(&v);
+    assert!(r.contains(&"php-define-credential".to_string()), "{r:?}");
+    assert!(r.contains(&"loose-password-assignment".to_string()), "{r:?}");
+
+    // -k / --keyword performs case-insensitive grep-style hunting
+    let o = kh(d.path(), &["scan", "www", "-k", "password", "-f", "grep", "-q"]);
+    assert!(o.status.success());
+    let out = stdout(&o);
+    assert!(out.contains("wp-config.php:2:"), "{out}");
+    assert!(out.contains("app.ini:1:"), "{out}");
+    assert!(stderr(&o).is_empty(), "quiet mode should suppress stderr: {}", stderr(&o));
+}
+
+#[test]
+fn grep_format_prints_each_matching_line_once() {
+    let d = TempDir::new().unwrap();
+    write(d.path(), "app.env", "DB_PASSWORD=\"MyPassword!2024xyz#Q7\"\n");
+    // Two keyword hits and a secret on one line are still one line of grep output.
+    let o = kh(d.path(), &["scan", ".", "-k", "password", "-f", "grep", "-q"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stdout(&o).lines().count(), 1, "{}", stdout(&o));
+}
+
+#[test]
+fn quiet_mode_silences_config_warnings() {
+    let d = TempDir::new().unwrap();
+    write(d.path(), "keyhound.toml", "allow_list = []\n");
+    write(d.path(), "a.txt", "nothing here\n");
+    let o = kh(d.path(), &["scan", ".", "-q"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).is_empty(), "{}", stderr(&o));
+    // Without -q the typo is still pointed out.
+    assert!(stderr(&kh(d.path(), &["scan", "."])).contains("allow_list"));
+}
+
+#[test]
+fn cli_keyword_colliding_with_custom_rule_succeeds() {
+    let d = TempDir::new().unwrap();
+    write(
+        d.path(),
+        "keyhound.toml",
+        "[[rules]]\nid = \"keyword-foo\"\ndescription = \"custom\"\nseverity = \"low\"\npattern = 'CUSTOM_TOKEN'\nsecret_group = 0\n",
+    );
+    write(d.path(), "a.txt", "CUSTOM_TOKEN and foo\n");
+    let o = kh(d.path(), &["scan", ".", "-k", "foo", "-f", "json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let r: Vec<String> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["path"] == "a.txt")
+        .map(|f| f["rule_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(r.contains(&"keyword-foo".to_string()), "{r:?}");
+    assert!(r.iter().any(|id| id.starts_with("keyword-foo-")), "{r:?}");
+    assert_eq!(r.len(), 2, "{r:?}");
+}
+
+#[test]
+fn cli_tracked_but_ignored_reincluded_by_dot_ignore_counted_once() {
+    let d = repo();
+    write(d.path(), "secret.env", &format!("GH={}\n", ghp()));
+    write(d.path(), ".gitignore", "secret.env\n");
+    write(d.path(), ".ignore", "!secret.env\n");
+    git(d.path(), &["add", "-f", "secret.env"]);
+    commit_all(d.path(), "init");
+    let v = json(d.path(), &["scan", "."]);
+    assert_eq!(v["findings"].as_array().unwrap().len(), 1, "{v}");
+    // `.gitignore`, `.ignore`, and `secret.env` — `secret.env` must not be counted twice.
+    assert_eq!(v["stats"]["files_scanned"], 3, "{v}");
+    let expected_bytes = ("secret.env\n".len() + "!secret.env\n".len() + format!("GH={}\n", ghp()).len()) as u64;
+    assert_eq!(v["stats"]["bytes_scanned"], expected_bytes, "{v}");
+}
+
+#[test]
+fn cli_git_files_scanned_excludes_binary_and_lock_and_sniffs_oversized_utf16() {
+    let d = repo();
+    fs::write(d.path().join("logo.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+    write(d.path(), "Cargo.lock", "# lockfile\nversion = 3\n");
+    write(d.path(), "app.env", &format!("GH={}\n", ghp()));
+    commit_all(d.path(), "files");
+    let v = json(d.path(), &["git", "."]);
+    assert_eq!(v["stats"]["files_scanned"], 1, "{v}");
+
+    let mut utf16 = vec![0xFFu8, 0xFEu8];
+    let chunk = "hello world line\n";
+    while utf16.len() <= 2 * 1024 * 1024 + 1024 {
+        for u in chunk.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    fs::write(d.path().join("big_utf16.txt"), &utf16).unwrap();
+    let mut bin = vec![0u8; 2 * 1024 * 1024 + 1024];
+    for (i, b) in bin.iter_mut().enumerate().take(512) {
+        *b = (i as u8).wrapping_mul(17);
+    }
+    fs::write(d.path().join("big.dat"), &bin).unwrap();
+    commit_all(d.path(), "big");
+    let v = json(d.path(), &["git", "."]);
+    let unscanned: Vec<&str> = v["stats"]["unscanned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["path"].as_str())
+        .collect();
+    assert!(unscanned.contains(&"big_utf16.txt"), "{v}");
+    assert!(!unscanned.contains(&"big.dat"), "{v}");
+}
+
+#[test]
+fn cli_save_baseline_and_output_collision_fails_without_clobbering() {
+    let d = TempDir::new().unwrap();
+    write(d.path(), "a.env", &format!("GH={}\n", ghp()));
+    let orig = "{\"fingerprints\":[\"keep\"]}\n";
+    write(d.path(), "keyhound-baseline.json", orig);
+
+    let o = kh(
+        d.path(),
+        &[
+            "scan",
+            ".",
+            "--no-baseline",
+            "--save-baseline",
+            "-o",
+            "keyhound-baseline.json",
+            "-f",
+            "pretty",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert_eq!(fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(), orig);
+
+    let o2 = kh(
+        d.path(),
+        &["scan", ".", "--no-baseline", "-f", "json", "-o", "keyhound-baseline.json"],
+    );
+    assert!(o2.status.success(), "{}", stderr(&o2));
+}
+
+#[test]
+fn cli_multi_target_external_paths_and_tui_git_multi_path() {
+    let r = repo();
+    let tok1 = ghp();
+    let tok2 = ghp2();
+    write(
+        r.path(),
+        "keyhound.toml",
+        &format!("[allowlist]\nsecrets = ['{tok1}', '{tok2}']\n"),
+    );
+    let sub = r.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let ext1 = TempDir::new().unwrap();
+    let ext2 = TempDir::new().unwrap();
+    write(ext1.path(), "a.env", &format!("GH={tok1}\n"));
+    write(ext2.path(), "b.env", &format!("GH={tok2}\n"));
+
+    let v = json(
+        &sub,
+        &["scan", ext1.path().to_str().unwrap(), ext2.path().to_str().unwrap()],
+    );
+    let findings = v["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{v}");
+    for f in findings {
+        let p = f["path"].as_str().unwrap();
+        assert!(!p.starts_with("sub/"), "path wrongly prefixed: {p}");
+        assert!(Path::new(p).is_file(), "path does not resolve: {p}");
+    }
+
+    let o = kh(
+        r.path(),
+        &["tui", "--git", ext1.path().to_str().unwrap(), ext2.path().to_str().unwrap()],
+    );
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("git mode accepts a single repository path"), "{}", stderr(&o));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_multi_target_symlinked_repo_paths_match_baseline() {
+    let r = repo();
+    write(r.path(), "a/x.env", &format!("GH={}\n", ghp()));
+    write(r.path(), "b/y.env", &format!("GH={}\n", ghp2()));
+    let save = kh(r.path(), &["scan", ".", "--save-baseline"]);
+    assert!(save.status.success(), "{}", stderr(&save));
+
+    let link_parent = TempDir::new().unwrap();
+    let link = link_parent.path().join("repo-link");
+    std::os::unix::fs::symlink(r.path(), &link).unwrap();
+
+    let v = json(
+        link_parent.path(),
+        &[
+            "scan",
+            link.join("a").to_str().unwrap(),
+            link.join("b").to_str().unwrap(),
+        ],
+    );
+    assert!(v["findings"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["stats"]["baselined_count"], 2, "{v}");
+}
+
+#[test]
+fn grep_format_lists_matches_in_file_and_line_order() {
+    let d = TempDir::new().unwrap();
+    // Severity must not reorder grep output: a.env's low finding (line 1) comes
+    // before its critical one (line 2), and both before b.env.
+    write(d.path(), "a.env", &format!("API_KEY=\"Xk9#mP2$vL5@nQ8!wR4^tY6&\"\nt={}\n", ghp()));
+    write(d.path(), "b.env", &format!("t={}\n", ghp2()));
+    let o = kh(d.path(), &["scan", ".", "-f", "grep", "-q"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    let at: Vec<String> = out
+        .lines()
+        .map(|l| l.splitn(3, ':').take(2).collect::<Vec<_>>().join(":"))
+        .collect();
+    assert_eq!(at, vec!["a.env:1", "a.env:2", "b.env:1"], "{out}");
+}
+
+#[test]
+fn custom_keyword_named_rules_are_redacted_like_any_rule() {
+    // Only `-k` terms are shown verbatim under --redact. A config rule that happens
+    // to be called `keyword-*` finds values, and those stay hidden (SARIF included).
+    let d = TempDir::new().unwrap();
+    write(
+        d.path(),
+        "keyhound.toml",
+        "[[rules]]\nid = 'keyword-acme'\ndescription = 'Acme token'\nseverity = 'high'\npattern = '(acme_[a-z0-9]{12})'\nsecret_group = 1\n",
+    );
+    let token = format!("{}{}", "acme_", "k9x2m7q4w8z3");
+    write(d.path(), "a.txt", &format!("t = {token}\n"));
+    for format in ["json", "sarif"] {
+        let o = kh(d.path(), &["scan", ".", "--redact", "-f", format]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(stdout(&o).contains("keyword-acme"), "{format}: {}", stdout(&o));
+        assert!(!stdout(&o).contains(&token), "{format} leaks the value: {}", stdout(&o));
+    }
+}
+

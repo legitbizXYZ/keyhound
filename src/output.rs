@@ -12,6 +12,8 @@ pub enum OutputFormat {
     Json,
     Ndjson,
     Sarif,
+    /// `grep -rn` style `path:line:preview` (one finding per line, pipe-friendly)
+    Grep,
 }
 
 pub fn render_report<W: Write>(
@@ -35,7 +37,34 @@ pub fn render_report<W: Write>(
             Ok(())
         }
         OutputFormat::Sarif => render_sarif(report, rules, writer),
+        OutputFormat::Grep => render_grep(report, writer),
     }
+}
+
+/// Like `grep -n`: matches in file and line order (not by severity), each matching
+/// line printed once however many findings it holds.
+fn render_grep<W: Write>(report: &ScanReport, writer: &mut W) -> Result<()> {
+    let sha = |f: &crate::model::Finding| f.commit.as_ref().map(|c| c.sha.clone());
+    let mut ordered: Vec<_> = report.findings.iter().collect();
+    ordered.sort_by(|a, b| {
+        (a.path.as_str(), a.line, a.column, sha(a)).cmp(&(b.path.as_str(), b.line, b.column, sha(b)))
+    });
+    let mut printed = std::collections::HashSet::new();
+    for f in ordered {
+        let commit = f.commit.as_ref().map(|c| c.sha.as_str());
+        if !printed.insert((commit, f.path.as_str(), f.line)) {
+            continue;
+        }
+        let path = printable(&f.path);
+        let preview = printable(&f.line_preview);
+        if let Some(ref commit) = f.commit {
+            let short: String = commit.sha.chars().take(7).collect();
+            writeln!(writer, "{}:{path}:{}:{preview}", printable(&short), f.line)?;
+        } else {
+            writeln!(writer, "{path}:{}:{preview}", f.line)?;
+        }
+    }
+    Ok(())
 }
 
 /// Fixed-width, colour-coded severity label (`CRIT`, `HIGH`, `MED `, `LOW `).
@@ -124,7 +153,10 @@ pub fn printable_lines(s: &str) -> impl Iterator<Item = String> + '_ {
 
 /// [`printable`] for a whole message, keeping its line breaks.
 pub fn printable_block(s: &str) -> String {
-    s.split('\n').map(printable).collect::<Vec<_>>().join("\n")
+    s.split('\n')
+        .map(|l| printable(l.strip_suffix('\r').unwrap_or(l)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The preview with the reported value picked out.

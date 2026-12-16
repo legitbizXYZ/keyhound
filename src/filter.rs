@@ -178,14 +178,21 @@ pub(crate) fn is_likely_placeholder_full(
     }
 
     // Template / variable references like ${API_KEY}, $SECRET, {{token}}, <YOUR_KEY>
-    let is_shell_var = trimmed
-        .strip_prefix('$')
-        .is_some_and(|rest| {
-            // A variable name cannot start with a digit: `$3cr3tPass` is a password.
-            rest.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-                && rest.len() < 40
-                && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        });
+    let is_shell_var = trimmed.strip_prefix('$').is_some_and(|rest| {
+        // A variable name cannot start with a digit (`$3cr3tPass`), and mixed-case
+        // alphanumeric strings without underscores (`$MySecretPass123`) look like passwords.
+        let has_lower = rest.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = rest.bytes().any(|b| b.is_ascii_uppercase());
+        let has_digit = rest.bytes().any(|b| b.is_ascii_digit());
+        rest.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && rest.len() < 40
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !(has_lower && has_upper && has_digit && !rest.contains('_'))
+    });
     if trimmed.starts_with("${")
         || trimmed.contains("${")
         || trimmed.starts_with("{{")
@@ -193,8 +200,11 @@ pub(crate) fn is_likely_placeholder_full(
         || trimmed.starts_with("process.env.")
         || trimmed.starts_with("os.environ")
         || trimmed.starts_with("ENV[")
-        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
-        || (trimmed.contains('<') && trimmed.contains('>'))
+        || (trimmed.starts_with('<')
+            && trimmed.ends_with('>')
+            && trimmed.len() > 2
+            && !trimmed[1..trimmed.len() - 1].contains(['<', '>']))
+        || has_angle_placeholder(trimmed)
         || is_shell_var
     {
         return true;
@@ -240,6 +250,61 @@ pub(crate) fn is_likely_placeholder_full(
     }
 
     false
+}
+
+/// True when `s` contains an embedded angle-bracket placeholder such as `<API_KEY>`,
+/// `<your-token>`, or `<replace_me>`, while avoiding real passwords that happen to
+/// contain `<` and `>` (like `P@ss<123>word!` or `P@ss>123<word!`).
+fn has_angle_placeholder(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        let start = i + rel + 1;
+        let Some(end_rel) = bytes[start..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let inner = &s[start..start + end_rel];
+        let trimmed = inner.trim();
+        let valid_chars = trimmed.len() >= 2
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-' | b' '));
+        let all_upper = trimmed
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+            && !trimmed.bytes().any(|b| b.is_ascii_lowercase());
+        let has_sep = trimmed.bytes().any(|b| matches!(b, b'_' | b'-' | b' '));
+        let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
+        if valid_chars && has_alpha && (all_upper || has_sep) {
+            return true;
+        }
+        i = start + end_rel + 1;
+    }
+    false
+}
+
+/// Values the loose password rule meets in ordinary code and configuration that are
+/// not passwords: literals (`true`, `null`), filesystem paths (`pwd = /usr/bin`),
+/// dotted code references (`config.db.password`) and credential words standing for
+/// themselves (`self.password = password`).
+pub(crate) fn is_loose_password_noise(value: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "true", "false", "null", "none", "undefined", "empty", "required", "optional",
+        "enabled", "disabled", "default", "pass", "password", "passwd", "secret",
+        "secret_key", "secretkey", "api_key", "apikey", "auth_token", "authtoken", "token",
+    ];
+    let v = value.trim();
+    if WORDS.iter().any(|w| v.eq_ignore_ascii_case(w)) {
+        return true;
+    }
+    if ["/", "~/", "./", "../"].iter().any(|p| v.starts_with(p)) {
+        return true;
+    }
+    let identifier = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    v.contains('.') && v.split('.').all(identifier)
 }
 
 /// Allowlist compiled from config / CLI options.

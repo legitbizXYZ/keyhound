@@ -48,7 +48,7 @@ Run `keyhound` with no arguments to drop straight into its **interactive TUI**, 
 | **Interactive TUI by default** | Launch straight into a clean menu with OS-aware high-value directory presets, live progress bar, streaming results, full-screen inspection, in-place redaction, undo, and built-in workflows (`?`). |
 | **True parallel multi-directory scanning** | Walk and scan multiple directories simultaneously across every CPU core—scanning begins immediately before traversal finishes. |
 | **Sees where other scanners stop** | Reads `.env` and dotfiles, full git history (even UTF-16 blobs, commit messages, and `.gitattributes`-hidden diffs), nested archives in memory, and multi-GB mailboxes with decoded MIME attachments. |
-| **High signal, low noise** | 78 curated rules backed by `RegexSet` prefiltering, per-rule Shannon entropy floors, placeholder rejection, cryptographic/checksum validators (Luhn, mod-97, SSA, ABA, BIP-39), and one-secret-one-finding deduplication. |
+| **High signal, low noise** | 84 curated rules backed by `RegexSet` prefiltering, per-rule Shannon entropy floors, placeholder rejection, cryptographic/checksum validators (Luhn, mod-97, SSA, ABA, BIP-39), and one-secret-one-finding deduplication. |
 | **100% local & honest about blind spots** | Zero outbound traffic. Anything skipped due to permissions, size limits, or encrypted archives is explicitly reported in **not scanned** (`stats.unscanned`) rather than silently called clean. |
 
 ---
@@ -194,7 +194,7 @@ keyhound hook uninstall               # cleanly remove
 
 ## What It Detects
 
-**78 built-in rules** (**66 secret**, **6 financial**, **6 PII**). Secrets, private keys, password-manager exports, 2FA URIs, BIP-39 seed phrases, and crypto wallets run **by default**; add `--pii` to enable payment cards, IBANs, routing numbers, and personal data, or `--only-pii` to audit data dumps and logs exclusively. Run `keyhound rules --pii` (or press `6` in the TUI) to inspect every rule, severity, and entropy threshold.
+**84 built-in rules** (**72 secret**, **6 financial**, **6 PII**). Secrets, private keys, password-manager exports, 2FA URIs, BIP-39 seed phrases, and crypto wallets run **by default**; add `--pii` to enable payment cards, IBANs, routing numbers, and personal data, or `--only-pii` to audit data dumps and logs exclusively. Run `keyhound rules --pii` (or press `6` in the TUI) to inspect every rule, severity, and entropy threshold.
 
 | Category | Coverage |
 | :--- | :--- |
@@ -204,7 +204,8 @@ keyhound hook uninstall               # cleanly remove
 | **SaaS & Dev Tools** | Stripe live/restricted, Square, Slack tokens + webhooks, Discord webhooks, SendGrid, Mailchimp, Twilio, Shopify, Telegram bot, Sentry DSN, Linear, Notion, Datadog API + app keys, New Relic, Postman, Figma, Airtable |
 | **Infra & Secrets Managers** | Terraform Cloud, Pulumi, 1Password service accounts, Doppler |
 | **Crypto Wallets** | BIP-39 seed phrases (any formatting: wrapped, numbered, comma/quoted, uppercase), Ethereum keystore JSON, MetaMask vaults |
-| **Keys, Auth & Dotfiles** | PEM, PGP & PuTTY private keys, `otpauth://` TOTP/HOTP secrets, `.netrc`, `.git-credentials`, `.npmrc` |
+| **Keys, Auth & Dotfiles** | PEM, PGP & PuTTY private keys, `otpauth://` TOTP/HOTP secrets, `.netrc`, `.git-credentials`, `.npmrc`, `.htpasswd`, HTTP `Basic` auth headers |
+| **Web Roots & CLI** | PHP `define()` credentials (`wp-config.php`), ODBC/ADO.NET/JDBC connection strings, XML config passwords (`web.config`, `settings.xml`, `tomcat-users.xml`), CLI inline passwords (`sshpass`, `mysql -p`, `curl -u`, `wget`, `PGPASSWORD`) |
 | **Password Exports** | Plaintext CSV & JSON exports from Chrome, Firefox, Safari, Bitwarden, LastPass, 1Password, KeePassXC |
 | **Generic Credentials** | Database connection URIs (`postgresql+psycopg2://`, `redis://`, etc.), JWTs, hardcoded `Bearer` headers, high-entropy & hex credential assignments |
 | **Financial (`--pii`)** | Payment card numbers (Luhn-validated), IBANs (mod-97), US ABA routing numbers (checksum-validated) |
@@ -270,7 +271,7 @@ cargo build --release                                 # outputs ./target/release
 | Command | Description |
 | :--- | :--- |
 | `keyhound` | Launch the interactive TUI menu (default) |
-| `keyhound tui [PATHS...]` | Scan one or more paths in parallel and open straight into TUI triage |
+| `keyhound tui [PATHS...]` | Open the interactive TUI launch menu for one or more paths (use `scan -i` or `git -i` to jump straight into triage) |
 | `keyhound scan [PATHS...]` | Scan one or more files or directories in parallel |
 | `keyhound git [PATH]` | Scan commit history (or staged index with `--staged`) |
 | `keyhound hook <install\|uninstall\|status>` | Manage the git pre-commit hook |
@@ -280,7 +281,7 @@ cargo build --release                                 # outputs ./target/release
 
 | Flag | Description |
 | :--- | :--- |
-| `-f, --format <pretty\|json\|ndjson\|sarif>` | Output format (default: `pretty`) |
+| `-f, --format <pretty\|json\|ndjson\|sarif\|grep>` | Output format (default: `pretty`; `grep` emits `path:line:preview` in file order, one line per match) |
 | `-o, --output <FILE>` | Write report to file instead of stdout (owner-only `0600` when unredacted) |
 | `-s, --min-severity <low\|medium\|high\|critical>` | Filter findings below threshold |
 | `--pii` / `--only-pii` | Include PII & card rules / run PII & card rules exclusively |
@@ -290,6 +291,9 @@ cargo build --release                                 # outputs ./target/release
 | `-i, --interactive` | Open scan results directly in the TUI |
 | `--fail-on-findings` | Exit `1` on findings (with `-i`, exit `1` if findings remain open) |
 | `--no-entropy` | Disable generic high-entropy secret detection |
+| `--loose-passwords` | Enable relaxed `grep -rni password`-style matching for short/low-entropy assignments (only reports values no other rule finds) |
+| `-k, --keyword <TERM>` | Ad-hoc case-insensitive keyword hunt (repeatable, like `grep -rni <term>`); adds findings, never hides others, and the term itself is not masked by `--redact` |
+| `-q, --quiet` | Suppress stderr warnings, progress output, and tips (like `2>/dev/null`) |
 | `--redact` | Mask all secret/PII values in output and reports |
 
 - **`scan`-only flags:** `-a` / `--scan-archives`, `--no-mail`, `--include-ignored`, `--skip-hidden`, `--max-file-size`, `--max-archive-size`, `-j <threads>`.

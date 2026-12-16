@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
@@ -185,6 +185,8 @@ pub struct ScanProgress {
     pub commits_total: AtomicUsize,
     pub targets_done: AtomicUsize,
     pub targets_total: AtomicUsize,
+    /// Set by the TUI when the user interrupts an active scan (`Ctrl-C` / `Esc` / `q`).
+    pub cancelled: AtomicBool,
     current_label: Mutex<String>,
     recent_findings: Mutex<std::collections::VecDeque<LiveFinding>>,
 }
@@ -192,6 +194,10 @@ pub struct ScanProgress {
 impl ScanProgress {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     pub fn set_current(&self, label: &str) {
@@ -335,6 +341,7 @@ impl Baseline {
             Err(e) => return Err(e.into()),
         };
         let mut rest = self.fingerprints.clone();
+        let mut new_findings_len = None;
         if let Some(findings) = doc.get_mut("findings").and_then(|v| v.as_array_mut()) {
             findings.retain(|f| {
                 let fp = f.get("fingerprint").and_then(|v| v.as_str()).unwrap_or_default();
@@ -342,6 +349,14 @@ impl Baseline {
                 rest.remove(fp);
                 keep
             });
+            new_findings_len = Some(findings.len());
+        }
+        if let Some(len) = new_findings_len {
+            if let Some(stats) = doc.get_mut("stats").and_then(|s| s.as_object_mut()) {
+                if stats.contains_key("findings_count") {
+                    stats.insert("findings_count".to_string(), serde_json::json!(len));
+                }
+            }
         }
         let own = Baseline { fingerprints: rest };
         doc["fingerprints"] = serde_json::to_value(&own)?["fingerprints"].take();
@@ -391,6 +406,17 @@ fn resolve_symlink_target(path: &Path) -> std::path::PathBuf {
 /// A symlink is followed first: renaming over it would replace the link and leave
 /// the file it points to unchanged.
 pub fn write_file_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    write_file_atomic_inner(path, data, false)
+}
+
+/// Like [`write_file_atomic`], but enforces owner-only `0600` permissions on Unix
+/// even when overwriting an existing file with wider permissions (used for plaintext
+/// report exports).
+pub fn write_file_atomic_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    write_file_atomic_inner(path, data, true)
+}
+
+fn write_file_atomic_inner(path: &Path, data: &[u8], private: bool) -> anyhow::Result<()> {
     use std::fs;
     use std::io::Write;
     let resolved = resolve_symlink_target(path);
@@ -399,10 +425,16 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let name = path
+    let raw_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
+    // Keep the temp name comfortably within NAME_MAX (255 bytes) for long filenames.
+    let mut name_end = raw_name.len().min(180);
+    while name_end > 0 && !raw_name.is_char_boundary(name_end) {
+        name_end -= 1;
+    }
+    let name = &raw_name[..name_end];
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
         ".{name}.keyhound-{}-{seq}.tmp",
@@ -420,8 +452,10 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        if let Ok(meta) = fs::metadata(path) {
-            fs::set_permissions(&tmp, meta.permissions())?;
+        if !private {
+            if let Ok(meta) = fs::metadata(path) {
+                fs::set_permissions(&tmp, meta.permissions())?;
+            }
         }
         fs::rename(&tmp, path)?;
         Ok(())
