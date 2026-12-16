@@ -5,6 +5,7 @@
 **Your repo remembers every key you ever pasted into it. Your machine remembers even more. `keyhound` finds all of it.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square&labelColor=050505)](LICENSE)
+[![AUR](https://img.shields.io/aur/version/keyhound?style=flat-square&color=10b981&labelColor=050505)](https://aur.archlinux.org/packages/keyhound)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-34d399?style=flat-square&labelColor=050505)](https://www.rust-lang.org)
 [![Zero Telemetry](https://img.shields.io/badge/network-none%20%C2%B7%20100%25%20local-0ea5e9?style=flat-square&labelColor=050505)](#scope--security)
 [![legitbiz[research]](https://img.shields.io/badge/legitbiz%5Bresearch%5D-research.legitbiz.xyz-71717a?style=flat-square&labelColor=050505)](https://research.legitbiz.xyz)
