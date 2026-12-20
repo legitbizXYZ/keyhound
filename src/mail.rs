@@ -158,7 +158,10 @@ pub(crate) fn scan_mail_reader_nested<R: Read>(
                 lr
             }
             Err(e) => {
-                res.not_scanned(display_path, format!("unreadable after line {line_no}: {e}"));
+                res.not_scanned(
+                    display_path,
+                    format!("unreadable after line {line_no}: {e}"),
+                );
                 break;
             }
         };
@@ -279,7 +282,10 @@ fn read_line_capped<R: BufRead>(
     let mut rest = Vec::new();
     loop {
         rest.clear();
-        let n = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut rest)? as u64;
+        let n = reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_until(b'\n', &mut rest)? as u64;
         total += n;
         if n == 0 || rest.last() == Some(&b'\n') {
             return Ok(LineRead {
@@ -332,7 +338,10 @@ fn process_message(
         display_path.to_string()
     };
     if truncated {
-        res.not_scanned(&msg_path, "over --max-archive-size, rest of message not read");
+        res.not_scanned(
+            &msg_path,
+            "over --max-archive-size, rest of message not read",
+        );
     }
     if msg.is_empty() {
         return;
@@ -399,8 +408,10 @@ impl Walker<'_> {
     fn report_budget_exhausted(&mut self, entity: &[u8]) {
         if !self.budget_reported && !trim_ascii_ws(entity).is_empty() {
             self.budget_reported = true;
-            self.res
-                .not_scanned(self.msg_path, "over --max-archive-size, remaining parts not read");
+            self.res.not_scanned(
+                self.msg_path,
+                "over --max-archive-size, remaining parts not read",
+            );
         }
     }
 
@@ -640,7 +651,9 @@ impl Walker<'_> {
     fn lines_of(&self, part: &[u8]) -> Option<std::ops::RangeInclusive<usize>> {
         let base = self.msg.as_ptr() as usize;
         let start = (part.as_ptr() as usize).checked_sub(base)?;
-        let end = start.checked_add(part.len()).filter(|&e| e <= self.msg.len())?;
+        let end = start
+            .checked_add(part.len())
+            .filter(|&e| e <= self.msg.len())?;
         let newlines = |b: &[u8]| b.iter().filter(|&&c| c == b'\n').count();
         let first = newlines(&self.msg[..start]) + 1;
         Some(first..=first + newlines(&self.msg[start..end]))

@@ -1,12 +1,12 @@
 use crate::archive::{detect_archive_kind, scan_archive};
 use crate::content::{whole_file_span, Confirm};
 use crate::entropy::{char_class_count, is_hex, shannon_entropy};
-use crate::git::tracked_but_ignored;
-use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader, MailScanResult};
 use crate::filter::{
     decode_text, has_inline_ignore, is_default_skipped_path, is_likely_placeholder_full,
     is_loose_password_noise, Allowlist,
 };
+use crate::git::tracked_but_ignored;
+use crate::mail::{is_mail_path, looks_like_mail, scan_mail_reader, MailScanResult};
 use crate::model::{
     compute_finding_fingerprint, content_digest, redact_email, redact_seed_phrase,
     redact_sensitive, Baseline, CommitInfo, Finding, RuleCategory, ScanProgress, ScanReport,
@@ -153,7 +153,9 @@ impl ScanConfig {
     pub fn is_path_allowed(&self, display: &str) -> bool {
         let allowed = self.allowlist.is_path_allowed(display)
             || (self.path_remap.is_some()
-                && self.allowlist.is_path_allowed(&self.canonical_path(display)));
+                && self
+                    .allowlist
+                    .is_path_allowed(&self.canonical_path(display)));
         if allowed {
             self.tally_allowed_path(display);
         }
@@ -220,7 +222,7 @@ impl Default for ScanConfig {
             skip_default_excludes: false,
             scan_archives: false,
             scan_mail: true,
-            max_file_size: 2 * 1024 * 1024,      // 2 MiB per file/entry
+            max_file_size: 2 * 1024 * 1024, // 2 MiB per file/entry
             max_archive_bytes: 64 * 1024 * 1024, // 64 MiB uncompressed per archive
             threads: None,
             allowlist: Allowlist::default(),
@@ -300,7 +302,9 @@ fn generic_exception(spec: &RuleSpec, secret: &str, entropy: f64) -> bool {
     let lower = secret.to_ascii_lowercase();
     secret.len() <= 18
         && entropy >= 0.9 * (secret.len() as f64).log2()
-        && spec.min_char_classes.is_none_or(|n| char_class_count(secret) >= n)
+        && spec
+            .min_char_classes
+            .is_none_or(|n| char_class_count(secret) >= n)
         && !WORDS.iter().any(|w| lower.contains(w))
 }
 
@@ -488,7 +492,17 @@ pub fn scan_line(
 ) {
     let mut hits = Vec::new();
     collect_line_hits(line, 0, engine, cfg, &mut hits);
-    emit_findings(hits, line, None, Some(&[line_num]), path_str, commit, engine, cfg, out);
+    emit_findings(
+        hits,
+        line,
+        None,
+        Some(&[line_num]),
+        path_str,
+        commit,
+        engine,
+        cfg,
+        out,
+    );
 }
 
 /// Collects the per-line hits of one line that starts at byte `base` of the buffer.
@@ -842,7 +856,13 @@ fn emit_findings(
             let spans: &[Redaction] = if redact { &spans } else { &[] };
             if h.whole_buffer {
                 // Generous, because collapsing whitespace shortens it.
-                let r = render_around(text, (0, text.len()), (start, end), spans, 8 * PREVIEW_CONTEXT);
+                let r = render_around(
+                    text,
+                    (0, text.len()),
+                    (start, end),
+                    spans,
+                    8 * PREVIEW_CONTEXT,
+                );
                 let (left, right) = (collapse_whitespace(&r.left), collapse_whitespace(&r.right));
                 return format!(
                     "{}{}{}",
@@ -866,7 +886,14 @@ fn emit_findings(
                 r.right = head(&r.right, ctx).to_string();
             }
             let dots = |more: bool| if more { "..." } else { "" };
-            format!("{}{}{}{}{}", dots(r.more_left), r.left, r.value, r.right, dots(r.more_right))
+            format!(
+                "{}{}{}{}{}",
+                dots(r.more_left),
+                r.left,
+                r.value,
+                r.right,
+                dots(r.more_right)
+            )
         };
         let raw_preview = preview(false);
         let line_preview = if cfg.redact {
@@ -999,7 +1026,17 @@ pub(crate) fn scan_buffer(
     }
     let norm = normalized_for(text, engine);
     let (hits, lines) = collect_hits(text, norm.as_ref(), engine, cfg);
-    emit_findings(hits, text, lines.as_ref(), line_numbers, path_str, commit, engine, cfg, out);
+    emit_findings(
+        hits,
+        text,
+        lines.as_ref(),
+        line_numbers,
+        path_str,
+        commit,
+        engine,
+        cfg,
+        out,
+    );
 }
 
 /// `text` (a commit subject) with every value the rules recognise in it hidden.
@@ -1228,10 +1265,17 @@ fn scan_file(
     }
     if cfg.scan_mail && looks_like_mail(&bytes) {
         let res = scan_mail_reader(&bytes[..], display_path, engine, cfg, 0);
-        return Some((bytes.len() as u64, c.absorb_mail(res, cfg.progress.as_deref())));
+        return Some((
+            bytes.len() as u64,
+            c.absorb_mail(res, cfg.progress.as_deref()),
+        ));
     }
     let text = decode_text(&bytes)?;
-    let report_kind = if explicit_file { None } else { own_report(&text) };
+    let report_kind = if explicit_file {
+        None
+    } else {
+        own_report(&text)
+    };
     if report_kind == Some(true) {
         // Everything in it was found elsewhere already, but it must not go unnoticed;
         // check before scanning so its entries do not pollute suppression tallies.
@@ -1335,10 +1379,13 @@ impl Counters {
     }
 
     fn absorb_mail(&self, res: MailScanResult, progress: Option<&ScanProgress>) -> Vec<Finding> {
-        self.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
-        self.files_skipped.fetch_add(res.parts_skipped, Ordering::Relaxed);
+        self.emails_scanned
+            .fetch_add(res.messages, Ordering::Relaxed);
+        self.files_skipped
+            .fetch_add(res.parts_skipped, Ordering::Relaxed);
         if let Some(p) = progress {
-            p.files_skipped.fetch_add(res.parts_skipped, Ordering::Relaxed);
+            p.files_skipped
+                .fetch_add(res.parts_skipped, Ordering::Relaxed);
         }
         self.unscanned.lock().unwrap().extend(res.unscanned);
         res.findings
@@ -1367,7 +1414,8 @@ fn scan_candidate(
         Vec::new()
     };
     if let Some(p) = &cfg.progress {
-        let seen = c.files_scanned.load(Ordering::Relaxed) + c.files_skipped.load(Ordering::Relaxed);
+        let seen =
+            c.files_scanned.load(Ordering::Relaxed) + c.files_skipped.load(Ordering::Relaxed);
         if seen.is_multiple_of(8) {
             p.set_current(display);
         }
@@ -1381,14 +1429,20 @@ fn scan_candidate(
                 Ok(res) => {
                     c.archives_scanned.fetch_add(1, Ordering::Relaxed);
                     c.emails_scanned.fetch_add(res.messages, Ordering::Relaxed);
-                    c.files_scanned.fetch_add(res.entries_scanned, Ordering::Relaxed);
-                    c.files_skipped.fetch_add(res.entries_skipped, Ordering::Relaxed);
-                    c.bytes_scanned.fetch_add(res.bytes_scanned, Ordering::Relaxed);
+                    c.files_scanned
+                        .fetch_add(res.entries_scanned, Ordering::Relaxed);
+                    c.files_skipped
+                        .fetch_add(res.entries_skipped, Ordering::Relaxed);
+                    c.bytes_scanned
+                        .fetch_add(res.bytes_scanned, Ordering::Relaxed);
                     c.unscanned.lock().unwrap().extend(res.unscanned);
                     if let Some(p) = &cfg.progress {
-                        p.files_scanned.fetch_add(res.entries_scanned, Ordering::Relaxed);
-                        p.files_skipped.fetch_add(res.entries_skipped, Ordering::Relaxed);
-                        p.bytes_scanned.fetch_add(res.bytes_scanned, Ordering::Relaxed);
+                        p.files_scanned
+                            .fetch_add(res.entries_scanned, Ordering::Relaxed);
+                        p.files_skipped
+                            .fetch_add(res.entries_skipped, Ordering::Relaxed);
+                        p.bytes_scanned
+                            .fetch_add(res.bytes_scanned, Ordering::Relaxed);
                         p.record_findings(&res.findings);
                     }
                     res.findings
@@ -1465,8 +1519,7 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
             .ignore(!cfg.include_ignored)
             .filter_entry(|e| {
                 // Never traverse into .git internals during filesystem scan
-                !(e.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-                    && e.file_name() == ".git")
+                !(e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) && e.file_name() == ".git")
             });
 
         // .gitignore does not apply to files git tracks. Collect them upfront so files
@@ -1588,7 +1641,11 @@ pub fn scan_path(target: &Path, engine: &RuleEngine, cfg: &ScanConfig) -> Result
 /// When given a single path, delegates directly to [`scan_path`] so displayed paths
 /// remain relative to that target. For multiple targets, displayed paths retain their
 /// root prefix so every finding resolves unambiguously on disk.
-pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) -> Result<ScanReport> {
+pub fn scan_paths(
+    targets: &[PathBuf],
+    engine: &RuleEngine,
+    cfg: &ScanConfig,
+) -> Result<ScanReport> {
     if targets.is_empty() {
         anyhow::bail!("no scan target specified");
     }
@@ -1675,7 +1732,8 @@ pub fn scan_paths(targets: &[PathBuf], engine: &RuleEngine, cfg: &ScanConfig) ->
                     })
                     .collect()
             };
-            let tracked: HashSet<&Path> = tracked_entries.iter().map(|(p, _)| p.as_path()).collect();
+            let tracked: HashSet<&Path> =
+                tracked_entries.iter().map(|(p, _)| p.as_path()).collect();
             let seen_tracked: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
 
             builder.build_parallel().run(|| {
@@ -1890,10 +1948,20 @@ mod tests {
         // Redaction must also hold in the preview.
         let red = ScanConfig::default();
         let mut out = Vec::new();
-        scan_text(text, "t.txt", &engine_with(ScanMode::WholeBuffer), &red, &mut out);
+        scan_text(
+            text,
+            "t.txt",
+            &engine_with(ScanMode::WholeBuffer),
+            &red,
+            &mut out,
+        );
         assert_eq!(out.len(), 1);
         for w in ["alpha", "bravo", "charlie"] {
-            assert!(!out[0].line_preview.contains(w), "leak: {}", out[0].line_preview);
+            assert!(
+                !out[0].line_preview.contains(w),
+                "leak: {}",
+                out[0].line_preview
+            );
         }
 
         let mut out = Vec::new();
@@ -1909,9 +1977,18 @@ mod tests {
 
     #[test]
     fn test_whole_buffer_offset_map_after_whitespace_run() {
-        let cfg = ScanConfig { redact: false, ..ScanConfig::default() };
+        let cfg = ScanConfig {
+            redact: false,
+            ..ScanConfig::default()
+        };
         let mut out = Vec::new();
-        scan_text("x\n\n\nab SEED a b c", "t.txt", &engine_with(ScanMode::WholeBuffer), &cfg, &mut out);
+        scan_text(
+            "x\n\n\nab SEED a b c",
+            "t.txt",
+            &engine_with(ScanMode::WholeBuffer),
+            &cfg,
+            &mut out,
+        );
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].line, out[0].column), (4, 4));
     }

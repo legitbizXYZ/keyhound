@@ -51,13 +51,22 @@ fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn pem(label: &str, body: &str) -> String {
@@ -167,7 +176,10 @@ fn redact_and_sarif_never_include_the_content() {
             let out = text(d.path(), args);
             assert!(out.contains(rule), "{rule} {args:?}: {out}");
             // Headers and labels are not secret; the payload is.
-            for w in want.iter().filter(|w| w.len() > 8 && !w.contains("-----") && !w.contains(": ")) {
+            for w in want
+                .iter()
+                .filter(|w| w.len() > 8 && !w.contains("-----") && !w.contains(": "))
+            {
                 if ["DEK-Info", "\"tail\":\"kept\"", "line two, with comma"].contains(&w.as_str()) {
                     continue;
                 }
@@ -199,7 +211,8 @@ fn content_is_shown_from_archives_mail_and_git() {
     {
         let f = fs::File::create(d.path().join("b.zip")).unwrap();
         let mut z = zip::ZipWriter::new(f);
-        z.start_file("id_rsa", zip::write::SimpleFileOptions::default()).unwrap();
+        z.start_file("id_rsa", zip::write::SimpleFileOptions::default())
+            .unwrap();
         z.write_all(key.as_bytes()).unwrap();
         z.finish().unwrap();
     }
@@ -212,7 +225,12 @@ fn content_is_shown_from_archives_mail_and_git() {
     let all = v["findings"].as_array().unwrap();
     assert_eq!(all.len(), 2, "{v}");
     for f in all {
-        assert!(f["content"].as_str().is_some_and(|c| c.contains("bbbb2222")), "{f}");
+        assert!(
+            f["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("bbbb2222")),
+            "{f}"
+        );
     }
 
     let r = TempDir::new().unwrap();
@@ -220,35 +238,70 @@ fn content_is_shown_from_archives_mail_and_git() {
     write(r.path(), "id_rsa", &format!("{key}\n"));
     git(r.path(), &["add", "-A"]);
     let staged = json(r.path(), &["git", ".", "--staged"]);
-    assert!(content_of(&staged, "private-key-pem").unwrap().contains("bbbb2222"));
+    assert!(content_of(&staged, "private-key-pem")
+        .unwrap()
+        .contains("bbbb2222"));
     git(r.path(), &["commit", "-q", "-m", "c"]);
     let hist = json(r.path(), &["git", "."]);
-    assert!(content_of(&hist, "private-key-pem").unwrap().contains("bbbb2222"));
+    assert!(content_of(&hist, "private-key-pem")
+        .unwrap()
+        .contains("bbbb2222"));
 }
 
 #[test]
 fn tabs_are_shown_as_spaces_not_replacement_characters() {
     let d = TempDir::new().unwrap();
-    write(d.path(), "f", &format!("a:\tkey\t{}{}\n", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ"));
+    write(
+        d.path(),
+        "f",
+        &format!(
+            "a:\tkey\t{}{}\n",
+            "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ"
+        ),
+    );
     let out = text(d.path(), &["scan", "."]);
-    assert!(out.contains("a: key ghp_") && !out.contains('\u{fffd}'), "{out}");
+    assert!(
+        out.contains("a: key ghp_") && !out.contains('\u{fffd}'),
+        "{out}"
+    );
 }
 
 #[test]
 fn nothing_is_printed_twice_and_previews_are_trimmed() {
     let d = TempDir::new().unwrap();
     write(d.path(), "w.json", &format!("{KEYSTORE}\n"));
-    write(d.path(), ".netrc", "machine h.io login bob password s3cr3tT0ken99\n\n");
+    write(
+        d.path(),
+        ".netrc",
+        "machine h.io login bob password s3cr3tT0ken99\n\n",
+    );
     let out = text(d.path(), &["scan", "."]);
     assert_eq!(out.matches("\"crypto\":{").count(), 1, "{out}");
     assert!(out.lines().all(|l| l == l.trim_end()), "{out:?}");
     // A one-line key keeps the variable it is assigned to, and appears once.
-    write(d.path(), ".env", &format!("KEY=\"{}\" # note\n", pem("PRIVATE", "MIGHAgEAMBMG").replace('\n', "\\n")));
+    write(
+        d.path(),
+        ".env",
+        &format!(
+            "KEY=\"{}\" # note\n",
+            pem("PRIVATE", "MIGHAgEAMBMG").replace('\n', "\\n")
+        ),
+    );
     let out = text(d.path(), &["scan", ".env"]);
-    assert!(out.contains("KEY=\"-----BEGIN") && out.matches("MIGHAgEAMBMG").count() == 1, "{out}");
+    assert!(
+        out.contains("KEY=\"-----BEGIN") && out.matches("MIGHAgEAMBMG").count() == 1,
+        "{out}"
+    );
     // Too long for its preview: the preview for context, then everything.
     let long = "MIIE".repeat(200);
-    write(d.path(), ".env", &format!("KEY=\"{}\"\n", pem("PRIVATE", &long).replace('\n', "\\n")));
+    write(
+        d.path(),
+        ".env",
+        &format!("KEY=\"{}\"\n", pem("PRIVATE", &long).replace('\n', "\\n")),
+    );
     let out = text(d.path(), &["scan", ".env"]);
-    assert!(out.contains("KEY=\"-----BEGIN") && out.contains(&long) && out.contains("-----END"), "{out}");
+    assert!(
+        out.contains("KEY=\"-----BEGIN") && out.contains(&long) && out.contains("-----END"),
+        "{out}"
+    );
 }

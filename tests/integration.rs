@@ -71,7 +71,11 @@ fn test_directory_scan_and_fp_filtering() {
         rule_ids.contains(&"generic-high-entropy-secret"),
         "got: {rule_ids:?}"
     );
-    assert_eq!(report.findings.len(), 5, "unexpected extra findings: {rule_ids:?}");
+    assert_eq!(
+        report.findings.len(),
+        5,
+        "unexpected extra findings: {rule_ids:?}"
+    );
 
     // Verify redaction is active by default
     for f in &report.findings {
@@ -107,7 +111,12 @@ fn test_git_history_catches_deleted_secret_and_staged() {
             .arg("-C")
             .arg(dir.path())
             // Isolate from the developer's global hooks / signing config.
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .expect("git must be installed");
@@ -338,15 +347,28 @@ fn test_pii_and_credit_card_scanning_with_validators() {
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
     let rule_ids: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
 
-    assert!(rule_ids.contains(&"credit-card-number"), "got: {rule_ids:?}");
+    assert!(
+        rule_ids.contains(&"credit-card-number"),
+        "got: {rule_ids:?}"
+    );
     assert!(rule_ids.contains(&"us-ssn"), "got: {rule_ids:?}");
-    assert!(rule_ids.contains(&"iban-account-number"), "got: {rule_ids:?}");
-    assert!(rule_ids.contains(&"us-bank-routing-number"), "got: {rule_ids:?}");
+    assert!(
+        rule_ids.contains(&"iban-account-number"),
+        "got: {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"us-bank-routing-number"),
+        "got: {rule_ids:?}"
+    );
     assert!(rule_ids.contains(&"email-address"), "got: {rule_ids:?}");
     assert!(rule_ids.contains(&"phone-number"), "got: {rule_ids:?}");
     assert!(rule_ids.contains(&"date-of-birth"), "got: {rule_ids:?}");
     assert!(!rule_ids.contains(&"github-pat"));
-    assert_eq!(report.findings.len(), 7, "unexpected findings: {rule_ids:?}");
+    assert_eq!(
+        report.findings.len(),
+        7,
+        "unexpected findings: {rule_ids:?}"
+    );
 
     // Check PCI-safe redaction keeps only last 4 digits on credit cards
     let cc = report
@@ -422,12 +444,22 @@ fn test_parallel_git_matches_single_process_and_keeps_introducing_commit() {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir.path())
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .output()
             .expect("git must be installed");
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-q"]);
     let token = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
@@ -445,21 +477,42 @@ fn test_parallel_git_matches_single_process_and_keeps_introducing_commit() {
     }
 
     let engine = RuleEngine::build(true, vec![]).unwrap();
-    let parallel_cfg = ScanConfig { threads: Some(4), ..Default::default() };
-    let single_cfg = ScanConfig { threads: Some(1), ..Default::default() };
+    let parallel_cfg = ScanConfig {
+        threads: Some(4),
+        ..Default::default()
+    };
+    let single_cfg = ScanConfig {
+        threads: Some(1),
+        ..Default::default()
+    };
 
-    let p = scan_git(dir.path(), &engine, &parallel_cfg, &GitScanOptions::default()).unwrap();
+    let p = scan_git(
+        dir.path(),
+        &engine,
+        &parallel_cfg,
+        &GitScanOptions::default(),
+    )
+    .unwrap();
     let s = scan_git(dir.path(), &engine, &single_cfg, &GitScanOptions::default()).unwrap();
     assert_eq!(p.stats.commits_scanned, 80);
     assert_eq!(s.stats.commits_scanned, 80);
     assert_eq!(p.findings.len(), 1);
     assert_eq!(p.findings[0].commit.as_ref().unwrap().subject, "c10");
     assert_eq!(
-        p.findings.iter().map(|f| (&f.fingerprint, &f.commit.as_ref().unwrap().sha)).collect::<Vec<_>>(),
-        s.findings.iter().map(|f| (&f.fingerprint, &f.commit.as_ref().unwrap().sha)).collect::<Vec<_>>()
+        p.findings
+            .iter()
+            .map(|f| (&f.fingerprint, &f.commit.as_ref().unwrap().sha))
+            .collect::<Vec<_>>(),
+        s.findings
+            .iter()
+            .map(|f| (&f.fingerprint, &f.commit.as_ref().unwrap().sha))
+            .collect::<Vec<_>>()
     );
 
-    let all = GitScanOptions { all_occurrences: true, ..Default::default() };
+    let all = GitScanOptions {
+        all_occurrences: true,
+        ..Default::default()
+    };
     let pa = scan_git(dir.path(), &engine, &parallel_cfg, &all).unwrap();
     let sa = scan_git(dir.path(), &engine, &single_cfg, &all).unwrap();
     assert_eq!(pa.findings.len(), 2, "added at c10 and again at c60");
@@ -470,7 +523,10 @@ fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |a, (i, &b)| a | (b as u32) << (16 - 8 * i));
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, &b)| a | (b as u32) << (16 - 8 * i));
         for i in 0..4 {
             if i <= chunk.len() {
                 out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
@@ -508,16 +564,32 @@ fn test_email_files_decode_attachments_and_encoded_bodies() {
 
     let engine = RuleEngine::build(true, vec![]).unwrap();
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
-    let hits: Vec<(String, usize)> =
-        report.findings.iter().map(|f| (f.path.clone(), f.line)).collect();
-    assert!(hits.contains(&("creds.eml::prod.env".into(), 1)), "{hits:?}");
-    assert!(hits.contains(&("creds.eml::part-1.txt".into(), 1)), "{hits:?}");
+    let hits: Vec<(String, usize)> = report
+        .findings
+        .iter()
+        .map(|f| (f.path.clone(), f.line))
+        .collect();
+    assert!(
+        hits.contains(&("creds.eml::prod.env".into(), 1)),
+        "{hits:?}"
+    );
+    assert!(
+        hits.contains(&("creds.eml::part-1.txt".into(), 1)),
+        "{hits:?}"
+    );
     assert!(hits.contains(&("inbox.mbox".into(), 11)), "{hits:?}");
     assert_eq!(report.stats.emails_scanned, 3);
 
-    let off = ScanConfig { scan_mail: false, ..ScanConfig::default() };
+    let off = ScanConfig {
+        scan_mail: false,
+        ..ScanConfig::default()
+    };
     let report = scan_path(dir.path(), &engine, &off).unwrap();
-    assert_eq!(report.findings.len(), 1, "only the plain inline mbox hit without mail parsing");
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "only the plain inline mbox hit without mail parsing"
+    );
 }
 
 #[test]
@@ -532,7 +604,10 @@ fn test_qp_secret_visible_raw_is_reported_once() {
     let engine = RuleEngine::build(true, vec![]).unwrap();
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
-    assert_eq!((report.findings[0].path.as_str(), report.findings[0].line), ("m.eml", 6));
+    assert_eq!(
+        (report.findings[0].path.as_str(), report.findings[0].line),
+        ("m.eml", 6)
+    );
 }
 
 #[test]
@@ -545,7 +620,11 @@ fn test_long_line_window_edge_does_not_report_truncated_token() {
         fs::write(dir.path().join("min.txt"), line).unwrap();
         let engine = RuleEngine::build(true, vec![]).unwrap();
         let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
-        let secrets: Vec<&str> = report.findings.iter().map(|f| f.raw_secret.as_str()).collect();
+        let secrets: Vec<&str> = report
+            .findings
+            .iter()
+            .map(|f| f.raw_secret.as_str())
+            .collect();
         assert_eq!(secrets, vec![ghp.as_str()], "pad {pad}");
     }
 }
@@ -557,13 +636,22 @@ fn test_bip39_seed_phrase_one_word_per_line() {
     fs::write(dir.path().join("seed.txt"), words.replace(' ', "\n")).unwrap();
     let engine = RuleEngine::build(true, vec![]).unwrap();
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
-    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "crypto-seed-phrase").collect();
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "crypto-seed-phrase")
+        .collect();
     assert_eq!(hits.len(), 1, "{:?}", report.findings);
     assert_eq!(hits[0].secret, "abandon **** about");
-    assert!(!hits[0].line_preview.contains("abandon abandon"), "{}", hits[0].line_preview);
+    assert!(
+        !hits[0].line_preview.contains("abandon abandon"),
+        "{}",
+        hits[0].line_preview
+    );
 }
 
-const SEED12: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const SEED12: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
 #[test]
 fn test_bip39_heading_then_phrase_is_found_and_redacted_exactly() {
@@ -572,10 +660,18 @@ fn test_bip39_heading_then_phrase_is_found_and_redacted_exactly() {
     fs::write(dir.path().join("notes.txt"), body).unwrap();
     let engine = RuleEngine::build(true, vec![]).unwrap();
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
-    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "crypto-seed-phrase").collect();
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "crypto-seed-phrase")
+        .collect();
     assert_eq!(hits.len(), 1, "{:?}", report.findings);
     assert_eq!(hits[0].secret, "abandon **** about");
-    assert!(!hits[0].line_preview.contains("abandon abandon"), "{}", hits[0].line_preview);
+    assert!(
+        !hits[0].line_preview.contains("abandon abandon"),
+        "{}",
+        hits[0].line_preview
+    );
 }
 
 #[test]
@@ -585,13 +681,24 @@ fn test_bip39_embedded_in_long_run_redact_off() {
     let body = format!("{filler} {filler} {SEED12} {filler}\n");
     fs::write(dir.path().join("long.txt"), body).unwrap();
     let engine = RuleEngine::build(true, vec![]).unwrap();
-    let cfg = ScanConfig { redact: false, ..ScanConfig::default() };
+    let cfg = ScanConfig {
+        redact: false,
+        ..ScanConfig::default()
+    };
     let report = scan_path(dir.path(), &engine, &cfg).unwrap();
-    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "crypto-seed-phrase").collect();
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "crypto-seed-phrase")
+        .collect();
     assert_eq!(hits.len(), 1, "{:?}", report.findings);
     // Redact off: the secret is shown raw, but is a sub-span of the run (not the
     // whole 39+ word run) that fully contains the real mnemonic.
-    assert!(hits[0].raw_secret.contains(SEED12), "{}", hits[0].raw_secret);
+    assert!(
+        hits[0].raw_secret.contains(SEED12),
+        "{}",
+        hits[0].raw_secret
+    );
     assert!(hits[0].raw_secret.split(' ').count() < 39);
     assert_eq!(hits[0].secret, hits[0].raw_secret);
 }
@@ -599,11 +706,23 @@ fn test_bip39_embedded_in_long_run_redact_off() {
 #[test]
 fn test_otpauth_totp_uri() {
     let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("a.txt"), "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&issuer=Acme\n").unwrap();
-    fs::write(dir.path().join("b.txt"), "otpauth://totp/Acme:alice?issuer=Acme\n").unwrap();
+    fs::write(
+        dir.path().join("a.txt"),
+        "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&issuer=Acme\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.txt"),
+        "otpauth://totp/Acme:alice?issuer=Acme\n",
+    )
+    .unwrap();
     let engine = RuleEngine::build(true, vec![]).unwrap();
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
-    let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "otpauth-totp-uri").collect();
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "otpauth-totp-uri")
+        .collect();
     assert_eq!(hits.len(), 1, "{:?}", report.findings);
     assert!(hits[0].path.ends_with("a.txt"), "{}", hits[0].path);
 }
@@ -623,11 +742,19 @@ fn test_putty_private_key_header_and_openssh_pem_no_regression() {
     .unwrap();
     let engine = RuleEngine::build(true, vec![]).unwrap();
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
-    let putty: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "putty-private-key").collect();
+    let putty: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "putty-private-key")
+        .collect();
     assert_eq!(putty.len(), 1, "{:?}", report.findings);
     assert!(putty[0].path.ends_with("id.ppk"));
     assert_eq!(putty[0].severity, Severity::High);
-    let pem: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "private-key-pem").collect();
+    let pem: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "private-key-pem")
+        .collect();
     assert_eq!(pem.len(), 1, "{:?}", report.findings);
     assert!(pem[0].path.ends_with("id_ed25519"));
 }
@@ -693,17 +820,36 @@ fn test_password_export_does_not_leak_passwords_in_preview_or_secret() {
             let dir = TempDir::new().unwrap();
             fs::write(dir.path().join(file), body).unwrap();
             let engine = RuleEngine::build(true, vec![]).unwrap();
-            let cfg = ScanConfig { redact, ..ScanConfig::default() };
+            let cfg = ScanConfig {
+                redact,
+                ..ScanConfig::default()
+            };
             let report = scan_path(dir.path(), &engine, &cfg).unwrap();
-            let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == rule).collect();
+            let hits: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == rule)
+                .collect();
             assert_eq!(hits.len(), 1, "{rule} redact={redact}");
             let f = hits[0];
             assert_eq!(f.severity, Severity::Critical);
             assert_eq!(f.category, RuleCategory::Secret);
             for pw in ["hunter2pass", "Tr0ub4dor&3", "bob", "alice"] {
-                assert!(!f.line_preview.contains(pw), "{rule} redact={redact} preview: {}", f.line_preview);
-                assert!(!f.secret.contains(pw), "{rule} redact={redact} secret: {}", f.secret);
-                assert!(!f.raw_secret.contains(pw), "{rule} redact={redact} raw: {}", f.raw_secret);
+                assert!(
+                    !f.line_preview.contains(pw),
+                    "{rule} redact={redact} preview: {}",
+                    f.line_preview
+                );
+                assert!(
+                    !f.secret.contains(pw),
+                    "{rule} redact={redact} secret: {}",
+                    f.secret
+                );
+                assert!(
+                    !f.raw_secret.contains(pw),
+                    "{rule} redact={redact} raw: {}",
+                    f.raw_secret
+                );
             }
         }
     }
@@ -770,8 +916,16 @@ fn test_metamask_vault_with_key_metadata() {
 fn test_wallet_rules_near_misses_do_not_fire() {
     let dir = TempDir::new().unwrap();
     // crypto + hex ciphertext but no kdf / kdf "none"
-    fs::write(dir.path().join("a.json"), r#"{"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e1","kdf":"none"}}"#).unwrap();
-    fs::write(dir.path().join("b.json"), r#"{"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e1","mac":"abcd"}}"#).unwrap();
+    fs::write(
+        dir.path().join("a.json"),
+        r#"{"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e1","kdf":"none"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.json"),
+        r#"{"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e1","mac":"abcd"}}"#,
+    )
+    .unwrap();
     // valid-length data/iv/salt but far apart (not a vault)
     let filler = "x".repeat(2000);
     let far = format!(
@@ -787,22 +941,51 @@ fn test_wallet_rules_do_not_leak_payloads() {
     let eth = r#"{"version":3,"crypto":{"ciphertext":"5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46","kdf":"scrypt","mac":"517ead924a9d0dc3124507e3393d175ce3ff7c1e96529c6c555ce9e51205e9b2"}}"#;
     let mm = r#"{"data":"Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4","iv":"YWJjZGVmZ2hpamtsbW5vcA==","keyMetadata":{"algorithm":"PBKDF2"},"salt":"c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0c2E="}"#;
     for (file, body, rule, payloads) in [
-        ("k.json", eth, "eth-keystore-json", vec!["5318b4d5", "517ead92", "scrypt"]),
-        ("v.json", mm, "metamask-vault", vec!["Zm9vYmFy", "YWJjZGVm", "c2FsdHNh", "PBKDF2"]),
+        (
+            "k.json",
+            eth,
+            "eth-keystore-json",
+            vec!["5318b4d5", "517ead92", "scrypt"],
+        ),
+        (
+            "v.json",
+            mm,
+            "metamask-vault",
+            vec!["Zm9vYmFy", "YWJjZGVm", "c2FsdHNh", "PBKDF2"],
+        ),
     ] {
         for redact in [true, false] {
             let dir = TempDir::new().unwrap();
             fs::write(dir.path().join(file), body).unwrap();
             let engine = RuleEngine::build(true, vec![]).unwrap();
-            let cfg = ScanConfig { redact, ..ScanConfig::default() };
+            let cfg = ScanConfig {
+                redact,
+                ..ScanConfig::default()
+            };
             let report = scan_path(dir.path(), &engine, &cfg).unwrap();
-            let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == rule).collect();
+            let hits: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == rule)
+                .collect();
             assert_eq!(hits.len(), 1, "{rule} redact={redact}");
             let f = hits[0];
             for p in &payloads {
-                assert!(!f.line_preview.contains(p), "{rule} redact={redact} preview: {}", f.line_preview);
-                assert!(!f.secret.contains(p), "{rule} redact={redact} secret: {}", f.secret);
-                assert!(!f.raw_secret.contains(p), "{rule} redact={redact} raw: {}", f.raw_secret);
+                assert!(
+                    !f.line_preview.contains(p),
+                    "{rule} redact={redact} preview: {}",
+                    f.line_preview
+                );
+                assert!(
+                    !f.secret.contains(p),
+                    "{rule} redact={redact} secret: {}",
+                    f.secret
+                );
+                assert!(
+                    !f.raw_secret.contains(p),
+                    "{rule} redact={redact} raw: {}",
+                    f.raw_secret
+                );
             }
         }
     }
@@ -817,9 +1000,21 @@ fn cred_hits(dir: &std::path::Path, rule: &str) -> usize {
 #[test]
 fn test_credential_dotfiles_detected() {
     for (file, body, rule) in [
-        (".netrc", "machine api.example.com login bob password s3cr3tT0ken99\n", "netrc-password"),
-        (".git-credentials", "https://bob:ghp_Kd83jFh29sLq0Zx7VnB4mTy1RcWe5uA@github.com\n", "git-credentials-url"),
-        (".npmrc", "//registry.npmjs.org/:_authToken=npm_aBcD3fGh1JkLm9NoPqRs7TuVwXy5Z\n", "npmrc-authtoken"), // gitleaks:allow (test fixture)
+        (
+            ".netrc",
+            "machine api.example.com login bob password s3cr3tT0ken99\n",
+            "netrc-password",
+        ),
+        (
+            ".git-credentials",
+            "https://bob:ghp_Kd83jFh29sLq0Zx7VnB4mTy1RcWe5uA@github.com\n",
+            "git-credentials-url",
+        ),
+        (
+            ".npmrc",
+            "//registry.npmjs.org/:_authToken=npm_aBcD3fGh1JkLm9NoPqRs7TuVwXy5Z\n",
+            "npmrc-authtoken",
+        ), // gitleaks:allow (test fixture)
     ] {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(file), body).unwrap();
@@ -836,7 +1031,12 @@ fn test_credential_dotfiles_near_misses() {
         machine foo login bar\n\
         just some {\"type\": \"user\", \"private_key\": \"none\"} json\n";
     fs::write(dir.path().join("notes.txt"), body).unwrap();
-    for r in ["netrc-password", "git-credentials-url", "npmrc-authtoken", "gcp-service-account-json"] {
+    for r in [
+        "netrc-password",
+        "git-credentials-url",
+        "npmrc-authtoken",
+        "gcp-service-account-json",
+    ] {
         assert_eq!(cred_hits(dir.path(), r), 0, "{r}");
     }
 }
@@ -850,9 +1050,16 @@ fn test_gcp_service_account_json() {
             let dir = TempDir::new().unwrap();
             fs::write(dir.path().join("sa.json"), b).unwrap();
             let engine = RuleEngine::build(true, vec![]).unwrap();
-            let cfg = ScanConfig { redact, ..ScanConfig::default() };
+            let cfg = ScanConfig {
+                redact,
+                ..ScanConfig::default()
+            };
             let report = scan_path(dir.path(), &engine, &cfg).unwrap();
-            let hits: Vec<_> = report.findings.iter().filter(|f| f.rule_id == "gcp-service-account-json").collect();
+            let hits: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "gcp-service-account-json")
+                .collect();
             assert_eq!(hits.len(), 1, "redact={redact}");
             let f = hits[0];
             assert_eq!(f.severity, Severity::Critical);
@@ -868,10 +1075,18 @@ fn test_gcp_service_account_json() {
 #[test]
 fn test_netrc_multiline_layout() {
     let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join(".netrc"), "machine api.example.com\n  login bob\n  password s3cr3tT0ken99\n").unwrap(); // gitleaks:allow (test fixture)
+    fs::write(
+        dir.path().join(".netrc"),
+        "machine api.example.com\n  login bob\n  password s3cr3tT0ken99\n",
+    )
+    .unwrap(); // gitleaks:allow (test fixture)
     assert_eq!(cred_hits(dir.path(), "netrc-password"), 1);
     let one = TempDir::new().unwrap();
-    fs::write(one.path().join(".netrc"), "machine api.example.com login bob password s3cr3tT0ken99\n").unwrap(); // gitleaks:allow (test fixture)
+    fs::write(
+        one.path().join(".netrc"),
+        "machine api.example.com login bob password s3cr3tT0ken99\n",
+    )
+    .unwrap(); // gitleaks:allow (test fixture)
     assert_eq!(cred_hits(one.path(), "netrc-password"), 1);
 }
 
@@ -881,7 +1096,9 @@ fn fake_body(n: usize, alphabet: &str, seed: u64) -> String {
     let mut s = seed;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             chars[((s >> 33) as usize) % chars.len()]
         })
         .collect()
@@ -893,56 +1110,198 @@ const UPNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const URLSAFE: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 
 const NEW_PROVIDER_RULE_IDS: &[&str] = &[
-    "sentry-dsn", "linear-api-key", "notion-token", "vercel-blob-token", "netlify-pat",
-    "cloudflare-origin-ca-key", "cloudflare-api-token", "datadog-api-key", "datadog-app-key",
-    "newrelic-user-key", "supabase-access-token", "planetscale-token", "flyio-access-token",
-    "digitalocean-token", "heroku-api-key", "mailchimp-api-key",
-    "square-access-token", "square-oauth-secret", "groq-api-key", "xai-api-key",
-    "replicate-api-token", "perplexity-api-key", "postman-api-key", "figma-pat",
-    "airtable-pat", "terraform-cloud-token", "onepassword-service-account", "doppler-token",
-    "databricks-token", "pulumi-access-token",
+    "sentry-dsn",
+    "linear-api-key",
+    "notion-token",
+    "vercel-blob-token",
+    "netlify-pat",
+    "cloudflare-origin-ca-key",
+    "cloudflare-api-token",
+    "datadog-api-key",
+    "datadog-app-key",
+    "newrelic-user-key",
+    "supabase-access-token",
+    "planetscale-token",
+    "flyio-access-token",
+    "digitalocean-token",
+    "heroku-api-key",
+    "mailchimp-api-key",
+    "square-access-token",
+    "square-oauth-secret",
+    "groq-api-key",
+    "xai-api-key",
+    "replicate-api-token",
+    "perplexity-api-key",
+    "postman-api-key",
+    "figma-pat",
+    "airtable-pat",
+    "terraform-cloud-token",
+    "onepassword-service-account",
+    "doppler-token",
+    "databricks-token",
+    "pulumi-access-token",
 ];
 
 #[test]
 fn test_new_provider_keys_detected() {
     let cases: Vec<(&str, String)> = vec![
-        ("sentry-dsn", format!("SENTRY_DSN=https://{}@o123456.ingest.sentry.io/4501234567", fake_body(32, HEX, 1))),
-        ("linear-api-key", format!("LINEAR={}{}", "lin_api_", fake_body(40, ALNUM, 2))),
-        ("notion-token", format!("NOTION={}{}", "ntn_", fake_body(46, ALNUM, 3))),
-        ("vercel-blob-token", format!("T={}{}_{}", "vercel_blob_rw_", fake_body(16, ALNUM, 4), fake_body(30, ALNUM, 5))),
-        ("netlify-pat", format!("T={}{}", "nfp_", fake_body(36, ALNUM, 6))),
-        ("cloudflare-origin-ca-key", format!("K={}{}-{}", "v1.0-", fake_body(24, HEX, 7), fake_body(146, HEX, 8))),
-        ("cloudflare-api-token", format!("CLOUDFLARE_API_TOKEN={}", fake_body(40, URLSAFE, 9))),
-        ("datadog-api-key", format!("DD_API_KEY={}", fake_body(32, HEX, 10))),
-        ("datadog-app-key", format!("DD_APP_KEY={}", fake_body(40, HEX, 11))),
-        ("newrelic-user-key", format!("K={}{}", "NRAK-", fake_body(27, UPNUM, 12))),
-        ("supabase-access-token", format!("K={}{}", "sbp_", fake_body(40, HEX, 13))),
-        ("planetscale-token", format!("K={}{}", "pscale_tkn_", fake_body(43, URLSAFE, 14))),
-        ("flyio-access-token", format!("K={}{}", "fo1_", fake_body(43, URLSAFE, 15))),
-        ("digitalocean-token", format!("K={}{}", "dop_v1_", fake_body(64, HEX, 16))),
-        ("heroku-api-key", format!("K={}{}", "HRKU-AA", fake_body(58, URLSAFE, 17))),
-        ("mailchimp-api-key", format!("K={}-us14", fake_body(32, HEX, 19))),
-        ("square-access-token", format!("K={}{}", "sq0atp-", fake_body(22, URLSAFE, 20))),
-        ("square-oauth-secret", format!("K={}{}", "sq0csp-", fake_body(43, URLSAFE, 21))),
-        ("groq-api-key", format!("K={}{}", "gsk_", fake_body(52, ALNUM, 22))),
-        ("xai-api-key", format!("K={}{}", "xai-", fake_body(80, ALNUM, 23))),
-        ("replicate-api-token", format!("K={}{}", "r8_", fake_body(37, ALNUM, 24))),
-        ("perplexity-api-key", format!("K={}{}", "pplx-", fake_body(48, ALNUM, 25))),
-        ("postman-api-key", format!("K={}{}-{}", "PMAK-", fake_body(24, HEX, 26), fake_body(34, HEX, 27))),
-        ("figma-pat", format!("K={}{}", "figd_", fake_body(40, URLSAFE, 28))),
-        ("airtable-pat", format!("K={}{}.{}", "pat", fake_body(14, ALNUM, 29), fake_body(64, HEX, 30))),
-        ("terraform-cloud-token", format!("K={}.atlasv1.{}", fake_body(14, ALNUM, 31), fake_body(64, URLSAFE, 32))),
-        ("onepassword-service-account", format!("K={}{}", "ops_eyJ", fake_body(300, ALNUM, 33))),
-        ("doppler-token", format!("K={}{}", "dp.pt.", fake_body(43, ALNUM, 34))),
-        ("databricks-token", format!("K={}{}", "dapi", fake_body(32, HEX, 35))),
-        ("pulumi-access-token", format!("K={}{}", "pul-", fake_body(40, HEX, 36))),
+        (
+            "sentry-dsn",
+            format!(
+                "SENTRY_DSN=https://{}@o123456.ingest.sentry.io/4501234567",
+                fake_body(32, HEX, 1)
+            ),
+        ),
+        (
+            "linear-api-key",
+            format!("LINEAR={}{}", "lin_api_", fake_body(40, ALNUM, 2)),
+        ),
+        (
+            "notion-token",
+            format!("NOTION={}{}", "ntn_", fake_body(46, ALNUM, 3)),
+        ),
+        (
+            "vercel-blob-token",
+            format!(
+                "T={}{}_{}",
+                "vercel_blob_rw_",
+                fake_body(16, ALNUM, 4),
+                fake_body(30, ALNUM, 5)
+            ),
+        ),
+        (
+            "netlify-pat",
+            format!("T={}{}", "nfp_", fake_body(36, ALNUM, 6)),
+        ),
+        (
+            "cloudflare-origin-ca-key",
+            format!(
+                "K={}{}-{}",
+                "v1.0-",
+                fake_body(24, HEX, 7),
+                fake_body(146, HEX, 8)
+            ),
+        ),
+        (
+            "cloudflare-api-token",
+            format!("CLOUDFLARE_API_TOKEN={}", fake_body(40, URLSAFE, 9)),
+        ),
+        (
+            "datadog-api-key",
+            format!("DD_API_KEY={}", fake_body(32, HEX, 10)),
+        ),
+        (
+            "datadog-app-key",
+            format!("DD_APP_KEY={}", fake_body(40, HEX, 11)),
+        ),
+        (
+            "newrelic-user-key",
+            format!("K={}{}", "NRAK-", fake_body(27, UPNUM, 12)),
+        ),
+        (
+            "supabase-access-token",
+            format!("K={}{}", "sbp_", fake_body(40, HEX, 13)),
+        ),
+        (
+            "planetscale-token",
+            format!("K={}{}", "pscale_tkn_", fake_body(43, URLSAFE, 14)),
+        ),
+        (
+            "flyio-access-token",
+            format!("K={}{}", "fo1_", fake_body(43, URLSAFE, 15)),
+        ),
+        (
+            "digitalocean-token",
+            format!("K={}{}", "dop_v1_", fake_body(64, HEX, 16)),
+        ),
+        (
+            "heroku-api-key",
+            format!("K={}{}", "HRKU-AA", fake_body(58, URLSAFE, 17)),
+        ),
+        (
+            "mailchimp-api-key",
+            format!("K={}-us14", fake_body(32, HEX, 19)),
+        ),
+        (
+            "square-access-token",
+            format!("K={}{}", "sq0atp-", fake_body(22, URLSAFE, 20)),
+        ),
+        (
+            "square-oauth-secret",
+            format!("K={}{}", "sq0csp-", fake_body(43, URLSAFE, 21)),
+        ),
+        (
+            "groq-api-key",
+            format!("K={}{}", "gsk_", fake_body(52, ALNUM, 22)),
+        ),
+        (
+            "xai-api-key",
+            format!("K={}{}", "xai-", fake_body(80, ALNUM, 23)),
+        ),
+        (
+            "replicate-api-token",
+            format!("K={}{}", "r8_", fake_body(37, ALNUM, 24)),
+        ),
+        (
+            "perplexity-api-key",
+            format!("K={}{}", "pplx-", fake_body(48, ALNUM, 25)),
+        ),
+        (
+            "postman-api-key",
+            format!(
+                "K={}{}-{}",
+                "PMAK-",
+                fake_body(24, HEX, 26),
+                fake_body(34, HEX, 27)
+            ),
+        ),
+        (
+            "figma-pat",
+            format!("K={}{}", "figd_", fake_body(40, URLSAFE, 28)),
+        ),
+        (
+            "airtable-pat",
+            format!(
+                "K={}{}.{}",
+                "pat",
+                fake_body(14, ALNUM, 29),
+                fake_body(64, HEX, 30)
+            ),
+        ),
+        (
+            "terraform-cloud-token",
+            format!(
+                "K={}.atlasv1.{}",
+                fake_body(14, ALNUM, 31),
+                fake_body(64, URLSAFE, 32)
+            ),
+        ),
+        (
+            "onepassword-service-account",
+            format!("K={}{}", "ops_eyJ", fake_body(300, ALNUM, 33)),
+        ),
+        (
+            "doppler-token",
+            format!("K={}{}", "dp.pt.", fake_body(43, ALNUM, 34)),
+        ),
+        (
+            "databricks-token",
+            format!("K={}{}", "dapi", fake_body(32, HEX, 35)),
+        ),
+        (
+            "pulumi-access-token",
+            format!("K={}{}", "pul-", fake_body(40, HEX, 36)),
+        ),
     ];
     assert_eq!(cases.len(), NEW_PROVIDER_RULE_IDS.len());
     for (rule, body) in &cases {
         assert!(NEW_PROVIDER_RULE_IDS.contains(rule), "unlisted {rule}");
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
-        assert!(cred_hits(dir.path(), rule) >= 1, "{rule} not detected in {body}");
+        assert!(
+            cred_hits(dir.path(), rule) >= 1,
+            "{rule} not detected in {body}"
+        );
     }
 }
 
@@ -955,45 +1314,109 @@ fn test_new_provider_rule_count_delta() {
         let n = engine.rules.iter().filter(|r| r.spec.id == *id).count();
         assert_eq!(n, 1, "rule {id} should be present exactly once");
         let r = engine.rules.iter().find(|r| r.spec.id == *id).unwrap();
-        assert_eq!(r.spec.category, keyhound::model::RuleCategory::Secret, "{id}");
+        assert_eq!(
+            r.spec.category,
+            keyhound::model::RuleCategory::Secret,
+            "{id}"
+        );
     }
 }
 
 #[test]
 fn test_new_provider_alternation_branches_detected() {
     let cases: Vec<(&str, String)> = vec![
-        ("notion-token", format!("K={}{}", "secret_", fake_body(43, ALNUM, 41))),
-        ("square-access-token", format!("K={}{}", "EAAA", fake_body(60, URLSAFE, 42))),
-        ("planetscale-token", format!("K={}{}", "pscale_pw_", fake_body(43, URLSAFE, 43))),
-        ("planetscale-token", format!("K={}{}", "pscale_oauth_", fake_body(43, URLSAFE, 44))),
-        ("digitalocean-token", format!("K={}{}", "doo_v1_", fake_body(64, HEX, 45))),
-        ("digitalocean-token", format!("K={}{}", "dor_v1_", fake_body(64, HEX, 46))),
-        ("doppler-token", format!("K={}{}", "dp.st.", fake_body(43, ALNUM, 47))),
-        ("doppler-token", format!("K={}{}", "dp.sa.", fake_body(43, ALNUM, 48))),
-        ("doppler-token", format!("K={}{}", "dp.ct.", fake_body(43, ALNUM, 49))),
-        ("doppler-token", format!("K={}{}", "dp.scim.", fake_body(43, ALNUM, 50))),
-        ("doppler-token", format!("K={}{}", "dp.audit.", fake_body(43, ALNUM, 51))),
-        ("notion-token", format!("K={}{}", "secret_", fake_body(43, ALNUM, 52))),
+        (
+            "notion-token",
+            format!("K={}{}", "secret_", fake_body(43, ALNUM, 41)),
+        ),
+        (
+            "square-access-token",
+            format!("K={}{}", "EAAA", fake_body(60, URLSAFE, 42)),
+        ),
+        (
+            "planetscale-token",
+            format!("K={}{}", "pscale_pw_", fake_body(43, URLSAFE, 43)),
+        ),
+        (
+            "planetscale-token",
+            format!("K={}{}", "pscale_oauth_", fake_body(43, URLSAFE, 44)),
+        ),
+        (
+            "digitalocean-token",
+            format!("K={}{}", "doo_v1_", fake_body(64, HEX, 45)),
+        ),
+        (
+            "digitalocean-token",
+            format!("K={}{}", "dor_v1_", fake_body(64, HEX, 46)),
+        ),
+        (
+            "doppler-token",
+            format!("K={}{}", "dp.st.", fake_body(43, ALNUM, 47)),
+        ),
+        (
+            "doppler-token",
+            format!("K={}{}", "dp.sa.", fake_body(43, ALNUM, 48)),
+        ),
+        (
+            "doppler-token",
+            format!("K={}{}", "dp.ct.", fake_body(43, ALNUM, 49)),
+        ),
+        (
+            "doppler-token",
+            format!("K={}{}", "dp.scim.", fake_body(43, ALNUM, 50)),
+        ),
+        (
+            "doppler-token",
+            format!("K={}{}", "dp.audit.", fake_body(43, ALNUM, 51)),
+        ),
+        (
+            "notion-token",
+            format!("K={}{}", "secret_", fake_body(43, ALNUM, 52)),
+        ),
     ];
     for (rule, body) in &cases {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
-        assert!(cred_hits(dir.path(), rule) >= 1, "{rule} not detected in {body}");
+        assert!(
+            cred_hits(dir.path(), rule) >= 1,
+            "{rule} not detected in {body}"
+        );
     }
 }
 
 #[test]
 fn test_new_provider_near_misses_do_not_fire() {
     let cases: Vec<(&str, String)> = vec![
-        ("groq-api-key", format!("K={}{}", "gsk_", fake_body(30, ALNUM, 61))),
-        ("supabase-access-token", format!("K={}{}", "sbp_", fake_body(20, HEX, 63))),
-        ("digitalocean-token", format!("K={}{}", "dop_v1_", fake_body(40, HEX, 64))),
-        ("postman-api-key", format!("K={}{}-{}", "PMAK-", fake_body(10, HEX, 65), fake_body(34, HEX, 66))),
+        (
+            "groq-api-key",
+            format!("K={}{}", "gsk_", fake_body(30, ALNUM, 61)),
+        ),
+        (
+            "supabase-access-token",
+            format!("K={}{}", "sbp_", fake_body(20, HEX, 63)),
+        ),
+        (
+            "digitalocean-token",
+            format!("K={}{}", "dop_v1_", fake_body(40, HEX, 64)),
+        ),
+        (
+            "postman-api-key",
+            format!(
+                "K={}{}-{}",
+                "PMAK-",
+                fake_body(10, HEX, 65),
+                fake_body(34, HEX, 66)
+            ),
+        ),
     ];
     for (rule, body) in &cases {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("app.env"), format!("{body}\n")).unwrap();
-        assert_eq!(cred_hits(dir.path(), rule), 0, "{rule} fired on near-miss {body}");
+        assert_eq!(
+            cred_hits(dir.path(), rule),
+            0,
+            "{rule} fired on near-miss {body}"
+        );
     }
 }
 
@@ -1002,7 +1425,10 @@ fn test_bare_key_hex32_is_not_mailgun() {
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("config.js"),
-        concat!("const cacheKey = \"key-", "098f6bcd4621d373cade4e832627b4f6\";\n"),
+        concat!(
+            "const cacheKey = \"key-",
+            "098f6bcd4621d373cade4e832627b4f6\";\n"
+        ),
     )
     .unwrap();
     assert_eq!(cred_hits(dir.path(), "mailgun-api-key"), 0);
@@ -1015,7 +1441,11 @@ fn test_bare_key_hex32_is_not_mailgun() {
 #[test]
 fn test_clean_file_has_no_findings_with_whole_buffer_rules() {
     let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("a.txt"), "hello world\nnothing to see here\n\n\nfoo bar baz\n").unwrap();
+    fs::write(
+        dir.path().join("a.txt"),
+        "hello world\nnothing to see here\n\n\nfoo bar baz\n",
+    )
+    .unwrap();
     let engine = RuleEngine::build(true, vec![]).unwrap();
     assert!(engine.has_whole_buffer && !engine.whole_buffer_indices.is_empty());
     let report = scan_path(dir.path(), &engine, &ScanConfig::default()).unwrap();
@@ -1029,12 +1459,22 @@ fn test_git_history_and_staged_detect_whole_buffer_rules() {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir.path())
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .output()
             .expect("git must be installed");
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-q"]);
 
@@ -1064,10 +1504,21 @@ fn test_git_history_and_staged_detect_whole_buffer_rules() {
     let ids: Vec<&str> = hist.findings.iter().map(|f| f.rule_id.as_str()).collect();
     assert!(ids.contains(&"crypto-seed-phrase"), "got: {ids:?}");
     assert!(ids.contains(&"netrc-password"), "got: {ids:?}");
-    let seed_f = hist.findings.iter().find(|f| f.rule_id == "crypto-seed-phrase").unwrap();
+    let seed_f = hist
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "crypto-seed-phrase")
+        .unwrap();
     assert_eq!(seed_f.line, 2);
-    assert_eq!(seed_f.commit.as_ref().unwrap().subject, "add seed and netrc");
-    let netrc_f = hist.findings.iter().find(|f| f.rule_id == "netrc-password").unwrap();
+    assert_eq!(
+        seed_f.commit.as_ref().unwrap().subject,
+        "add seed and netrc"
+    );
+    let netrc_f = hist
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "netrc-password")
+        .unwrap();
     assert_eq!(netrc_f.line, 3);
 
     // Stage a plaintext password export CSV without committing and verify --staged catches it.
@@ -1088,7 +1539,10 @@ fn test_git_history_and_staged_detect_whole_buffer_rules() {
     )
     .unwrap();
     assert!(
-        staged.findings.iter().any(|f| f.rule_id == "password-export-csv"),
+        staged
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "password-export-csv"),
         "staged findings: {:?}",
         staged.findings
     );
@@ -1106,8 +1560,10 @@ fn test_mail_forwarded_zip_rfc2231_and_multiple_attachments() {
     let mut zip_bytes = Vec::new();
     {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
-        z.start_file("prod.env", SimpleFileOptions::default()).unwrap();
-        z.write_all(format!("TOKEN={fake_ghp}\n").as_bytes()).unwrap();
+        z.start_file("prod.env", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(format!("TOKEN={fake_ghp}\n").as_bytes())
+            .unwrap();
         z.finish().unwrap();
     }
 
@@ -1152,11 +1608,14 @@ fn test_mail_forwarded_zip_rfc2231_and_multiple_attachments() {
     let report = scan_path(dir.path(), &engine, &cfg).unwrap();
     let paths: Vec<&str> = report.findings.iter().map(|f| f.path.as_str()).collect();
     assert!(
-        paths.iter().any(|p| p.contains("prod_backup_archive.zip::prod.env")),
+        paths
+            .iter()
+            .any(|p| p.contains("prod_backup_archive.zip::prod.env")),
         "forwarded RFC2231 zip attachment missed: {paths:?}"
     );
     assert!(
-        paths.contains(&"wallets.eml::wallet1.json") && paths.contains(&"wallets.eml::wallet2.json"),
+        paths.contains(&"wallets.eml::wallet1.json")
+            && paths.contains(&"wallets.eml::wallet2.json"),
         "both distinct wallet attachments must be reported: {paths:?}"
     );
 }
@@ -1189,7 +1648,11 @@ fn test_archive_budget_skips_truncated_entry() {
         ..Default::default()
     };
     let report = scan_path(dir.path(), &engine, &cfg).unwrap();
-    assert!(report.findings.is_empty(), "truncated entry should not be scanned: {:?}", report.findings);
+    assert!(
+        report.findings.is_empty(),
+        "truncated entry should not be scanned: {:?}",
+        report.findings
+    );
     assert!(report.stats.files_skipped >= 1);
 }
 
@@ -1201,7 +1664,11 @@ fn test_tui_multiline_seed_utf16_redaction_and_bulk_triage() {
 
     // 1. Multi-line seed phrase file
     let seed_path = dir.path().join("seed.txt");
-    fs::write(&seed_path, format!("intro\n{}\noutro\n", SEED12.replace(' ', "\n"))).unwrap();
+    fs::write(
+        &seed_path,
+        format!("intro\n{}\noutro\n", SEED12.replace(' ', "\n")),
+    )
+    .unwrap();
 
     // 2. UTF-16 LE file with BOM containing a GitHub PAT
     let utf16_path = dir.path().join("win.ps1");
@@ -1222,7 +1689,10 @@ fn test_tui_multiline_seed_utf16_redaction_and_bulk_triage() {
     // Sort by Path: seed.txt then win.ps1
     app.cycle_sort_order();
     assert_eq!(app.sort_order, SortOrder::Path);
-    assert_eq!(app.report.findings[app.selected_finding_index().unwrap()].path, "seed.txt");
+    assert_eq!(
+        app.report.findings[app.selected_finding_index().unwrap()].path,
+        "seed.txt"
+    );
 
     // Redact multi-line seed phrase in place!
     app.redact_selected_in_place().unwrap();
@@ -1233,7 +1703,10 @@ fn test_tui_multiline_seed_utf16_redaction_and_bulk_triage() {
     app.cycle_triage_filter();
     assert_eq!(app.triage_filter, TriageFilter::OpenOnly);
     assert_eq!(app.filtered_indices.len(), 1);
-    assert_eq!(app.report.findings[app.selected_finding_index().unwrap()].path, "win.ps1");
+    assert_eq!(
+        app.report.findings[app.selected_finding_index().unwrap()].path,
+        "win.ps1"
+    );
 
     // Redact UTF-16 LE file in place and verify BOM + UTF-16 encoding preserved!
     app.redact_selected_in_place().unwrap();
@@ -1264,7 +1737,11 @@ fn test_cli_rules_grouping_auto_baseline_config_and_hook() {
     // 2. Auto-discovery of keyhound.toml, --save-baseline, auto-discovery of baseline, --no-baseline.
     let dir = TempDir::new().unwrap();
     let fake_ghp = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
-    fs::write(dir.path().join("app.env"), format!("GH={fake_ghp}\nCUSTOM=ACME_9xK2mP7qR4tV8wZ1bN5cD3fG\n")).unwrap();
+    fs::write(
+        dir.path().join("app.env"),
+        format!("GH={fake_ghp}\nCUSTOM=ACME_9xK2mP7qR4tV8wZ1bN5cD3fG\n"),
+    )
+    .unwrap();
     fs::write(
         dir.path().join("keyhound.toml"),
         r#"
@@ -1289,7 +1766,13 @@ secret_group = 1
 
     // --no-config skips keyhound.toml -> finds only github-pat.
     let scan_nocfg = Command::new(bin)
-        .args(["scan", dir.path().to_str().unwrap(), "--no-config", "-f", "json"])
+        .args([
+            "scan",
+            dir.path().to_str().unwrap(),
+            "--no-config",
+            "-f",
+            "json",
+        ])
         .output()
         .unwrap();
     let r_nc: keyhound::model::ScanReport = serde_json::from_slice(&scan_nocfg.stdout).unwrap();
@@ -1300,12 +1783,22 @@ secret_group = 1
         .args(["scan", dir.path().to_str().unwrap(), "--save-baseline"])
         .output()
         .unwrap();
-    assert!(save.status.success(), "{}", String::from_utf8_lossy(&save.stderr));
+    assert!(
+        save.status.success(),
+        "{}",
+        String::from_utf8_lossy(&save.stderr)
+    );
     assert!(dir.path().join("keyhound-baseline.json").is_file());
 
     // Subsequent scan auto-loads keyhound-baseline.json -> 0 findings, 2 baselined!
     let scan2 = Command::new(bin)
-        .args(["scan", dir.path().to_str().unwrap(), "-f", "json", "--fail-on-findings"])
+        .args([
+            "scan",
+            dir.path().to_str().unwrap(),
+            "-f",
+            "json",
+            "--fail-on-findings",
+        ])
         .output()
         .unwrap();
     assert!(scan2.status.success());
@@ -1315,7 +1808,13 @@ secret_group = 1
 
     // --no-baseline ignores keyhound-baseline.json -> 2 findings again!
     let scan3 = Command::new(bin)
-        .args(["scan", dir.path().to_str().unwrap(), "--no-baseline", "-f", "json"])
+        .args([
+            "scan",
+            dir.path().to_str().unwrap(),
+            "--no-baseline",
+            "-f",
+            "json",
+        ])
         .output()
         .unwrap();
     let r3: keyhound::model::ScanReport = serde_json::from_slice(&scan3.stdout).unwrap();
@@ -1325,7 +1824,13 @@ secret_group = 1
     let lock_path = dir.path().join("Cargo.lock");
     fs::write(&lock_path, format!("token = \"{fake_ghp}\"\n")).unwrap();
     let lock_scan = Command::new(bin)
-        .args(["scan", lock_path.to_str().unwrap(), "--no-baseline", "-f", "json"])
+        .args([
+            "scan",
+            lock_path.to_str().unwrap(),
+            "--no-baseline",
+            "-f",
+            "json",
+        ])
         .output()
         .unwrap();
     let r_lock: keyhound::model::ScanReport = serde_json::from_slice(&lock_scan.stdout).unwrap();
@@ -1340,7 +1845,12 @@ secret_group = 1
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-q"]);
     // Override any global core.hooksPath on the host with a repo-local hooks path.
@@ -1350,7 +1860,11 @@ secret_group = 1
         .args(["hook", "install", repo.path().to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(install.status.success(), "{}", String::from_utf8_lossy(&install.stderr));
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
     let hook_file = repo.path().join(".git/hooks/pre-commit");
     assert!(hook_file.is_file());
 
@@ -1375,5 +1889,7 @@ secret_group = 1
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    assert!(fs::read_to_string(&hook_file).unwrap().contains("echo custom"));
+    assert!(fs::read_to_string(&hook_file)
+        .unwrap()
+        .contains("echo custom"));
 }

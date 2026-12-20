@@ -52,7 +52,8 @@ impl<'t> Confirm<'t> {
         match rule_id {
             "password-export-json" => self.then(end, Login, 4000, Password, 1500),
             "eth-keystore-json" => {
-                self.then(end, Ciphertext, 600, Kdf, 600) || self.then(end, Kdf, 600, Ciphertext, 600)
+                self.then(end, Ciphertext, 600, Kdf, 600)
+                    || self.then(end, Kdf, 600, Ciphertext, 600)
             }
             "metamask-vault" => {
                 self.nearby(Iv, start, end, 400, 600) && self.nearby(Salt, start, end, 400, 600)
@@ -85,7 +86,12 @@ impl<'t> Confirm<'t> {
     }
 
     /// Occurrences of `field` starting within `gap` bytes after `from`.
-    fn within(&self, field: Field, from: usize, gap: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    fn within(
+        &self,
+        field: Field,
+        from: usize,
+        gap: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
         let all = self.all(field);
         let first = all.partition_point(|m| m.0 < from);
         all[first..]
@@ -148,7 +154,10 @@ fn pem_block(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
             let label_ok = close <= 40 && rest[..close].contains("PRIVATE KEY");
             let middle = &tail[..foot];
             if label_ok && has_key_body(middle) && is_key_material(middle) {
-                return Some((start, end + foot + "-----END ".len() + close + "-----".len()));
+                return Some((
+                    start,
+                    end + foot + "-----END ".len() + close + "-----".len(),
+                ));
             }
         }
     }
@@ -168,7 +177,13 @@ fn pem_block(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
 }
 
 const PEM_FIELDS: &[&str] = &[
-    "Proc-Type:", "DEK-Info:", "Version:", "Comment:", "Hash:", "Charset:", "MessageID:",
+    "Proc-Type:",
+    "DEK-Info:",
+    "Version:",
+    "Comment:",
+    "Hash:",
+    "Charset:",
+    "MessageID:",
 ];
 
 fn pem_pieces(s: &str) -> impl Iterator<Item = &str> {
@@ -199,8 +214,14 @@ fn is_base64(s: &str) -> bool {
 /// A `.ppk` file: its known fields and base64 lines, through the private section.
 fn putty_block(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
     const FIELDS: &[&str] = &[
-        "Encryption:", "Comment:", "Public-Lines:", "Key-Derivation:", "Argon2-", "Private-Lines:",
-        "Private-MAC:", "Private-Hash:",
+        "Encryption:",
+        "Comment:",
+        "Public-Lines:",
+        "Key-Derivation:",
+        "Argon2-",
+        "Private-Lines:",
+        "Private-MAC:",
+        "Private-Hash:",
     ];
     let tail = &text[end..floor_char_boundary(text, end + MAX_BLOCK)];
     let mut len = 0;
@@ -296,11 +317,7 @@ fn enclosing_brace(text: &str, pos: usize) -> Option<usize> {
                         i += n + 1;
                         continue;
                     }
-                    i += if n % 2 == 0 {
-                        n
-                    } else {
-                        (n + 1).min(pos - i)
-                    };
+                    i += if n % 2 == 0 { n } else { (n + 1).min(pos - i) };
                     continue;
                 }
                 b'"' if escaped => {
@@ -410,10 +427,21 @@ mod tests {
 
     #[test]
     fn test_spans_stay_on_char_boundaries() {
-        for text in ["-----BEGIN é", "{é\"", "x{\\\"é", "name,url,username,password\né,\"é\n", "[é\\"] {
+        for text in [
+            "-----BEGIN é",
+            "{é\"",
+            "x{\\\"é",
+            "name,url,username,password\né,\"é\n",
+            "[é\\",
+        ] {
             for rule in [
-                "private-key-pem", "putty-private-key", "password-export-csv",
-                "password-export-json", "eth-keystore-json", "gcp-service-account-json", "metamask-vault",
+                "private-key-pem",
+                "putty-private-key",
+                "password-export-csv",
+                "password-export-json",
+                "eth-keystore-json",
+                "gcp-service-account-json",
+                "metamask-vault",
             ] {
                 for start in (0..text.len()).filter(|&i| text.is_char_boundary(i)) {
                     for end in (start..=text.len()).filter(|&i| text.is_char_boundary(i)) {
@@ -432,7 +460,10 @@ mod tests {
         let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
         let end = concat!("-----END ", "PRIVATE KEY-----");
         let empty = format!("{begin}\n{end}\n");
-        assert_eq!(whole_file_span("private-key-pem", &empty, 0, begin.len()), None);
+        assert_eq!(
+            whole_file_span("private-key-pem", &empty, 0, begin.len()),
+            None
+        );
 
         let json = format!(
             r#"prefix {{"note": "}}", "type": "service_account", "private_key": "{begin}\nAAAA1111BBBB\n{end}\n"}} suffix"#
@@ -448,14 +479,24 @@ mod tests {
 
     #[test]
     fn test_enclosing_brace_handles_raw_strings_and_quote_parity_traps() {
-        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----\\nAAAA1111\\n", "-----END ", "PRIVATE KEY-----");
+        let pem = concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\\nAAAA1111\\n",
+            "-----END ",
+            "PRIVATE KEY-----"
+        );
         let pat = r#""type": "service_account""#;
 
         // `lo == 0` with an unmatched leading quote (e.g. Rust raw string literal).
         let raw_at_start = format!(r##"r#"{{"note": "}}", {pat}, "private_key": "{pem}"}}"#"##);
         let start = raw_at_start.find(pat).unwrap();
-        let (s, _) = whole_file_span("gcp-service-account-json", &raw_at_start, start, start + pat.len())
-            .expect("should find opening brace even when lo == 0");
+        let (s, _) = whole_file_span(
+            "gcp-service-account-json",
+            &raw_at_start,
+            start,
+            start + pat.len(),
+        )
+        .expect("should find opening brace even when lo == 0");
         assert_eq!(s, raw_at_start.find('{').unwrap());
 
         // Earlier `\"` collapses both `scan(false)` and `scan(true)` onto `in_string == true`;
@@ -464,8 +505,13 @@ mod tests {
             r##"let x = "a \" b"; r#"{{"msg": "hi {{ ", {pat}, "private_key": "{pem}"}}"#"##
         );
         let start = trapped.find(pat).unwrap();
-        let (s, _) = whole_file_span("gcp-service-account-json", &trapped, start, start + pat.len())
-            .expect("should recover opening brace after backslash-quote parity trap");
+        let (s, _) = whole_file_span(
+            "gcp-service-account-json",
+            &trapped,
+            start,
+            start + pat.len(),
+        )
+        .expect("should recover opening brace after backslash-quote parity trap");
         assert_eq!(s, trapped.find('{').unwrap(), "span={:?}", &trapped[s..]);
     }
 }

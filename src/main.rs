@@ -1,10 +1,12 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use colored::*;
+use keyhound::exfil::{collect_exfil, ExfilOptions, ExfilProfile, ManifestFormat};
 use keyhound::filter::Allowlist;
 use keyhound::git::{
     git_hooks_dir, git_toplevel, ignored_env_files, is_unborn, scan_git, GitScanOptions,
 };
+use keyhound::maintenance::{detect_channel, uninstall_action, update_action, InstallChannel};
 use keyhound::model::{Baseline, RuleCategory, ScanProgress, ScanReport, ScanStats, Severity};
 use keyhound::output::{human_size, printable, printable_block, render_report, OutputFormat};
 use keyhound::rules::{
@@ -70,8 +72,7 @@ struct Cli {
 enum Commands {
     /// Scan one or more directories or files in parallel for hardcoded secrets and credentials
     Scan {
-        /// Target file(s) or directory(ies) to scan in parallel
-        #[arg(default_value = ".")]
+        /// Target file(s) or directory(ies) to scan in parallel (prompts on a terminal when omitted)
         paths: Vec<PathBuf>,
 
         #[command(flatten)]
@@ -243,6 +244,15 @@ enum Commands {
         threads: Option<usize>,
     },
 
+    /// Collect high-value files from a host into a hash-manifested, exfil-ready bundle
+    Exfil(ExfilArgs),
+
+    /// Update keyhound using the package manager that installed it
+    Update(MaintenanceArgs),
+
+    /// Uninstall keyhound using the package manager that installed it
+    Uninstall(MaintenanceArgs),
+
     /// Install, remove, or inspect the git pre-commit secret-scanning hook
     Hook {
         #[command(subcommand)]
@@ -313,7 +323,7 @@ enum HookAction {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct CommonScanArgs {
     /// Output format
     #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Pretty)]
@@ -392,7 +402,102 @@ struct CommonScanArgs {
     fail_on_findings: bool,
 }
 
+#[derive(Args)]
+struct ExfilArgs {
+    /// Files or directories to collect from
+    #[arg(default_value = ".")]
+    paths: Vec<PathBuf>,
+
+    /// Collection profile(s): creds, browser, cloud, dev, history, vpn, wallet, system, docs, all
+    #[arg(short = 'p', long = "profile", value_enum, value_delimiter = ',')]
+    profiles: Vec<ExfilProfile>,
+
+    /// Directory to write the staging bundle into
+    #[arg(short = 'o', long, default_value = "keyhound-exfil")]
+    output: PathBuf,
+
+    /// Additional glob pattern to collect, even without a profile match (repeatable)
+    #[arg(long)]
+    include: Vec<String>,
+
+    /// Glob pattern to exclude (repeatable)
+    #[arg(long)]
+    exclude: Vec<String>,
+
+    /// Largest file to collect, e.g. 10M, 256M
+    #[arg(long, default_value = "32M", value_parser = parse_size)]
+    max_file_size: u64,
+
+    /// Stop collecting after this many bytes, e.g. 500M, 4G
+    #[arg(long, default_value = "2G", value_parser = parse_size)]
+    max_total_size: u64,
+
+    /// Don't run the secret scanner over collected files (path profiles only)
+    #[arg(long)]
+    no_scan: bool,
+
+    /// Package the staging directory as keyhound-exfil.tar.gz
+    #[arg(long)]
+    archive: bool,
+
+    /// Split the archive into chunks of this size, e.g. 5M (implies --archive)
+    #[arg(long, value_parser = parse_size)]
+    split: Option<u64>,
+
+    /// Encrypt the archive to this GPG recipient before splitting
+    #[arg(long, conflicts_with = "age_recipient", requires = "archive")]
+    gpg_recipient: Option<String>,
+
+    /// Encrypt the archive to this age recipient before splitting
+    #[arg(long, conflicts_with = "gpg_recipient", requires = "archive")]
+    age_recipient: Option<String>,
+
+    /// Extra manifest format(s): json, jsonl, csv (JSON is always written)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    manifest_formats: Vec<ManifestFormat>,
+
+    /// Continue an interrupted collection from an existing manifest
+    #[arg(long)]
+    resume: bool,
+
+    /// Remove the staging directory after creating the archive
+    #[arg(long, requires = "archive")]
+    clean_staging: bool,
+
+    /// Show what would be collected without writing anything
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Walk into node_modules, target, vendor, build, dist and cache directories
+    #[arg(long)]
+    no_prune: bool,
+
+    /// Engagement identifier recorded in the manifest
+    #[arg(long)]
+    engagement: Option<String>,
+
+    /// Print the manifest as JSON after collecting
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct MaintenanceArgs {
+    /// Print the command that would run, without running it
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Don't ask for confirmation
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// Override the detected install channel
+    #[arg(long, value_enum)]
+    method: Option<InstallChannel>,
+}
+
 /// Walk / archive / mail settings that only `scan` and `tui` expose.
+#[derive(Clone)]
 struct WalkOpts {
     include_ignored: bool,
     skip_hidden: bool,
@@ -423,6 +528,8 @@ impl Default for WalkOpts {
 struct BuiltScan {
     engine: RuleEngine,
     scan_cfg: ScanConfig,
+    /// The config file that was loaded, if any.
+    config_path: Option<PathBuf>,
     /// Whether `baseline_path` exists and was applied.
     baseline_loaded: bool,
     /// Where TUI `s` or `--save-baseline` saves fingerprints.
@@ -430,6 +537,7 @@ struct BuiltScan {
 }
 
 /// Where a scan's project files live and how its paths relate to them.
+#[derive(Clone)]
 struct Project {
     /// Directories searched for config / baseline files, nearest first.
     search: Vec<PathBuf>,
@@ -483,7 +591,11 @@ impl Project {
         );
         Project {
             search,
-            root: if rel.as_os_str().is_empty() { base } else { root.to_path_buf() },
+            root: if rel.as_os_str().is_empty() {
+                base
+            } else {
+                root.to_path_buf()
+            },
             remap,
         }
     }
@@ -496,7 +608,12 @@ impl Project {
     /// the repo subdirectory onto external paths.
     fn for_paths(paths: &[PathBuf]) -> Self {
         if paths.len() <= 1 {
-            return Self::containing(paths.first().map(PathBuf::as_path).unwrap_or(Path::new(".")));
+            return Self::containing(
+                paths
+                    .first()
+                    .map(PathBuf::as_path)
+                    .unwrap_or(Path::new(".")),
+            );
         }
         let git_root_of = |p: &Path| -> Option<PathBuf> {
             let canon = target_base_dir(p).canonicalize().ok()?;
@@ -537,7 +654,9 @@ impl Project {
                 !p.is_absolute() && d != ".." && !d.starts_with("../") && !d.starts_with("..\\")
             });
             let cwd_canon = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
-            let cwd_rel = cwd_canon.as_deref().and_then(|c| c.strip_prefix(&root).ok());
+            let cwd_rel = cwd_canon
+                .as_deref()
+                .and_then(|c| c.strip_prefix(&root).ok());
             let remap = if let Some(abs_root) = common_abs_root {
                 Some(PathRemap {
                     strip: format!("{}/", abs_root.to_string_lossy().trim_end_matches('/')),
@@ -609,7 +728,9 @@ fn shown(path: &Path) -> String {
         .and_then(|d| d.canonicalize())
         .ok()
         .and_then(|cwd| path.strip_prefix(cwd).ok().map(Path::to_path_buf));
-    rel.unwrap_or_else(|| path.to_path_buf()).display().to_string()
+    rel.unwrap_or_else(|| path.to_path_buf())
+        .display()
+        .to_string()
 }
 
 fn warn_unknown_keys(cfg_path: &Path, keys: &[String]) {
@@ -657,14 +778,16 @@ fn build_engine_and_config(
         extra_rules.extend(custom.rules.into_iter().map(RuleSpec::from));
         for p in custom.allowlist.paths {
             allowlist.path_patterns.push(
-                Regex::new(&p)
-                    .with_context(|| format!("{}: invalid allowlist path regex", shown(cfg_path)))?,
+                Regex::new(&p).with_context(|| {
+                    format!("{}: invalid allowlist path regex", shown(cfg_path))
+                })?,
             );
         }
         for s in custom.allowlist.secrets {
             allowlist.secret_patterns.push(
-                Regex::new(&s)
-                    .with_context(|| format!("{}: invalid allowlist secret regex", shown(cfg_path)))?,
+                Regex::new(&s).with_context(|| {
+                    format!("{}: invalid allowlist secret regex", shown(cfg_path))
+                })?,
             );
         }
     }
@@ -739,9 +862,9 @@ fn build_engine_and_config(
     Ok(BuiltScan {
         engine,
         scan_cfg,
+        config_path: cfg_path,
         baseline_loaded: found_baseline.as_ref().is_some_and(|p| p.exists()),
-        baseline_path: found_baseline
-            .unwrap_or_else(|| project.root.join(DEFAULT_BASELINE_FILE)),
+        baseline_path: found_baseline.unwrap_or_else(|| project.root.join(DEFAULT_BASELINE_FILE)),
     })
 }
 
@@ -825,8 +948,7 @@ fn write_report(report: &ScanReport, common: &CommonScanArgs, engine: &RuleEngin
             writeln!(
                 handle,
                 "{}",
-                "  tip: rerun with -i to triage in the TUI, or --save-baseline to accept"
-                    .dimmed()
+                "  tip: rerun with -i to triage in the TUI, or --save-baseline to accept".dimmed()
             )?;
         }
         handle.flush()?;
@@ -842,7 +964,9 @@ fn save_report_to_baseline(
 ) -> Result<()> {
     // Merged with what is on disk even under --no-baseline: saving only ever adds.
     let mut merged = Baseline::load_or_default(target_path)?;
-    merged.fingerprints.extend(existing.fingerprints.iter().cloned());
+    merged
+        .fingerprints
+        .extend(existing.fingerprints.iter().cloned());
     let before = merged.fingerprints.len();
     merged
         .fingerprints
@@ -1116,7 +1240,10 @@ fn finish(
             );
         }
     }
-    let primary = paths.first().map(PathBuf::as_path).unwrap_or(Path::new("."));
+    let primary = paths
+        .first()
+        .map(PathBuf::as_path)
+        .unwrap_or(Path::new("."));
     let notice_label = match source {
         Source::Files if paths.len() > 1 => format!("{} targets in parallel", paths.len()),
         Source::Files => primary.display().to_string(),
@@ -1126,7 +1253,8 @@ fn finish(
     let run = {
         let progress = Arc::new(ScanProgress::new());
         built.scan_cfg.progress = Some(Arc::clone(&progress));
-        let _notice = (!common.quiet).then(|| ScanNotice::show(&notice_label, Arc::clone(&progress)));
+        let _notice =
+            (!common.quiet).then(|| ScanNotice::show(&notice_label, Arc::clone(&progress)));
         scan(&built, progress)?
     };
     built.scan_cfg.progress = None;
@@ -1144,6 +1272,37 @@ fn finish(
         let (accepted, fingerprint_aliases) =
             collect_accepted_and_aliases(&built.scan_cfg, &report.findings);
         let rules = built.engine.rules.iter().map(|r| r.spec.clone()).collect();
+        let reload_common = common.clone();
+        let reload_paths = paths.to_vec();
+        let reload_source = source;
+        let reload_base = menu_base.clone();
+        let reload_menu = initial_menu.clone();
+        let reload_rules = move || -> Result<Vec<RuleSpec>> {
+            let project = match reload_source {
+                Source::Files => Project::for_paths(&reload_paths),
+                _ => Project::git(
+                    reload_paths
+                        .first()
+                        .map(PathBuf::as_path)
+                        .unwrap_or(Path::new(".")),
+                ),
+            };
+            let built = build_engine_and_config(
+                &reload_common,
+                &project,
+                WalkOpts {
+                    include_ignored: reload_menu.include_ignored,
+                    skip_hidden: reload_base.skip_hidden,
+                    scan_archives: reload_menu.scan_archives,
+                    scan_mail: reload_menu.scan_mail,
+                    max_file_size: reload_base.max_file_size,
+                    max_archive_bytes: reload_base.max_archive_size,
+                    threads: reload_base.threads,
+                    baseline_may_not_exist: true,
+                },
+            )?;
+            Ok(built.engine.rules.iter().map(|r| r.spec.clone()).collect())
+        };
         let open = run_tui(TuiOptions {
             report,
             root_path: tui_root,
@@ -1158,6 +1317,8 @@ fn finish(
             start_in_menu: false,
             initial_menu,
             rules,
+            config_path: built.config_path.clone(),
+            reload_rules: &reload_rules,
             rescan: &|progress| {
                 let run = scan(&built, progress)?;
                 let (_, fingerprint_aliases) =
@@ -1213,13 +1374,9 @@ fn finish(
 
 /// Points out `.env` files a directory scan left alone because git ignores them: the
 /// first place anyone expects secrets to be found.
-fn print_ignored_env_tip(
-    common: &CommonScanArgs,
-    path: &Path,
-    source: Source,
-    cfg: &ScanConfig,
-) {
-    let on_screen = !common.quiet && common.format == OutputFormat::Pretty && common.output.is_none();
+fn print_ignored_env_tip(common: &CommonScanArgs, path: &Path, source: Source, cfg: &ScanConfig) {
+    let on_screen =
+        !common.quiet && common.format == OutputFormat::Pretty && common.output.is_none();
     if source != Source::Files || !on_screen || cfg.include_ignored || !cfg.include_hidden {
         return;
     }
@@ -1257,7 +1414,11 @@ fn print_failure_hint(common: &CommonScanArgs, path: &Path, source: Source, n: u
         Source::History => format!("keyhound git {p}{pii} -i"),
         Source::Staged => format!("keyhound git {p} --staged{pii} -i"),
     };
-    let what = if source == Source::Staged { "commit blocked" } else { "failed" };
+    let what = if source == Source::Staged {
+        "commit blocked"
+    } else {
+        "failed"
+    };
     note!("\n{what}: {}", plural(n, "new finding"));
     note!("  triage     {}", printable(&triage));
     note!("  one line   add a `keyhound:ignore` comment to it");
@@ -1318,7 +1479,11 @@ impl ScanNotice {
                     let seg = 4usize;
                     let travel = BAR_W - seg;
                     let phase = tick % (travel * 2);
-                    let pos = if phase <= travel { phase } else { travel * 2 - phase };
+                    let pos = if phase <= travel {
+                        phase
+                    } else {
+                        travel * 2 - phase
+                    };
                     format!(
                         "[{}{}{}]",
                         "─".repeat(pos),
@@ -1391,7 +1556,8 @@ fn is_pristine_hook(script: &str) -> bool {
     const FLAGS: &[&str] = &[" --fail-on-findings", " --pii --fail-on-findings"];
     script.lines().all(|line| {
         let runs = |prefix: &str| {
-            line.strip_prefix(prefix).is_some_and(|rest| FLAGS.contains(&rest))
+            line.strip_prefix(prefix)
+                .is_some_and(|rest| FLAGS.contains(&rest))
         };
         matches!(line, "" | "#!/bin/sh" | HOOK_MARKER | "  exit 1" | "fi")
             || line == "if [ ! -x \"$kh\" ]; then"
@@ -1400,6 +1566,133 @@ fn is_pristine_hook(script: &str) -> bool {
             || runs("exec keyhound git . --staged")
             || runs("exec \"$kh\" git . --staged")
     })
+}
+
+/// Asks before running a command that changes the installation.
+fn confirm(prompt: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!("refusing to run without --yes in a non-interactive session");
+    }
+    print!("{prompt} [y/N] ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Expands a leading `~` to the user's home directory. The shell already does
+/// this for unquoted arguments; quoted ones reach us literally.
+fn expand_tilde(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return path;
+    };
+    if text == "~" {
+        return PathBuf::from(home);
+    }
+    match text.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(home).join(rest),
+        None => path,
+    }
+}
+
+/// Resolves the scan targets, prompting on a terminal when none were given.
+///
+/// Returns `None` when the user asked to quit at the prompt.
+fn resolve_scan_targets(
+    paths: Vec<PathBuf>,
+    interactive_tui: bool,
+) -> Result<Option<Vec<PathBuf>>> {
+    if !paths.is_empty() {
+        return Ok(Some(paths.into_iter().map(expand_tilde).collect()));
+    }
+    // `-i` opens the TUI, which has its own target picker, and piped runs
+    // (CI, tests, `keyhound scan | jq`) keep the historical default of `.`.
+    if interactive_tui || !io::stdin().is_terminal() {
+        return Ok(Some(vec![PathBuf::from(".")]));
+    }
+    prompt_scan_target()
+}
+
+/// Asks for a scan target, accepting shell-style shortcuts.
+fn prompt_scan_target() -> Result<Option<Vec<PathBuf>>> {
+    loop {
+        {
+            let mut err = io::stderr();
+            write!(
+                err,
+                "{} ",
+                "path to scan [. here · .. up · ~ home · - previous · q quit]:".bold()
+            )?;
+            err.flush()?;
+        }
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            // Ctrl-D: treat it like an empty answer.
+            note!("no path entered; scanning the current directory (.)");
+            return Ok(Some(vec![PathBuf::from(".")]));
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            note!("no path entered; scanning the current directory (.)");
+            return Ok(Some(vec![PathBuf::from(".")]));
+        }
+        if matches!(input.to_ascii_lowercase().as_str(), "q" | "quit" | "exit") {
+            note!("nothing to scan");
+            return Ok(None);
+        }
+        let path = match input {
+            // `cd -` semantics: the directory the shell was in before.
+            "-" => std::env::var_os("OLDPWD")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
+            other => Some(expand_tilde(PathBuf::from(other))),
+        };
+        let Some(path) = path else {
+            note!("no previous directory is known (- needs a shell OLDPWD)");
+            continue;
+        };
+        if !path.exists() {
+            note!("{}: no such file or directory", path.display());
+            continue;
+        }
+        let shown = path.canonicalize().unwrap_or_else(|_| path.clone());
+        note!("scanning {}", shown.display());
+        return Ok(Some(vec![path]));
+    }
+}
+
+fn run_maintenance(update: bool, args: MaintenanceArgs) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to locate the running executable")?;
+    let channel = args.method.unwrap_or_else(|| detect_channel(&exe));
+    let action = if update {
+        update_action(channel, &exe)?
+    } else {
+        uninstall_action(channel, &exe)
+    };
+
+    let verb = if update { "update" } else { "uninstall" };
+    println!(
+        "keyhound {} · {} install",
+        env!("CARGO_PKG_VERSION"),
+        channel.as_str()
+    );
+    println!("  {verb}: {}", action.describe());
+    if args.dry_run {
+        return Ok(());
+    }
+    if !args.yes && !confirm(&format!("really {verb}?"))? {
+        println!("aborted");
+        return Ok(());
+    }
+    action.run()?;
+    println!("{verb} complete");
+    Ok(())
 }
 
 fn run_hook(action: HookAction) -> Result<()> {
@@ -1517,7 +1810,11 @@ fn run_hook(action: HookAction) -> Result<()> {
             }
             let existing = fs::read_to_string(&hook_path).unwrap_or_default();
             if existing.contains(HOOK_MARKER) {
-                let modified = if is_pristine_hook(&existing) { "" } else { " (modified)" };
+                let modified = if is_pristine_hook(&existing) {
+                    ""
+                } else {
+                    " (modified)"
+                };
                 writeln!(
                     out,
                     "{} installed{modified}  {}",
@@ -1567,26 +1864,30 @@ fn launch_tui_menu(
         interactive: true,
         fail_on_findings: false,
     };
-    let built = build_engine_and_config(
-        &preview_common,
-        &project,
-        WalkOpts {
-            include_ignored: initial_menu.include_ignored,
-            skip_hidden: menu_base.skip_hidden,
-            scan_archives: initial_menu.scan_archives,
-            scan_mail: initial_menu.scan_mail,
-            max_file_size: menu_base.max_file_size,
-            max_archive_bytes: menu_base.max_archive_size,
-            threads: menu_base.threads,
-            baseline_may_not_exist: true,
-        },
-    )?;
+    let preview_walk = WalkOpts {
+        include_ignored: initial_menu.include_ignored,
+        skip_hidden: menu_base.skip_hidden,
+        scan_archives: initial_menu.scan_archives,
+        scan_mail: initial_menu.scan_mail,
+        max_file_size: menu_base.max_file_size,
+        max_archive_bytes: menu_base.max_archive_size,
+        threads: menu_base.threads,
+        baseline_may_not_exist: true,
+    };
+    let built = build_engine_and_config(&preview_common, &project, preview_walk.clone())?;
     let rules = built.engine.rules.iter().map(|r| r.spec.clone()).collect();
     let empty = ScanReport {
         stats: ScanStats::default(),
         findings: Vec::new(),
     };
     let default_req = initial_menu.clone();
+    let reload_common = preview_common.clone();
+    let reload_project = project.clone();
+    let reload_walk = preview_walk;
+    let reload_rules = move || -> Result<Vec<RuleSpec>> {
+        let built = build_engine_and_config(&reload_common, &reload_project, reload_walk.clone())?;
+        Ok(built.engine.rules.iter().map(|r| r.spec.clone()).collect())
+    };
     run_tui(TuiOptions {
         report: empty,
         root_path: primary,
@@ -1601,6 +1902,8 @@ fn launch_tui_menu(
         start_in_menu: true,
         initial_menu,
         rules,
+        config_path: built.config_path,
+        reload_rules: &reload_rules,
         rescan: &|progress| {
             execute_menu_scan(&default_req, &menu_base, progress).map(RescanOutcome::from)
         },
@@ -1635,6 +1938,9 @@ fn run() -> Result<ExitCode> {
             if common.interactive {
                 ensure_tty()?;
             }
+            let Some(paths) = resolve_scan_targets(paths, common.interactive)? else {
+                return Ok(ExitCode::SUCCESS);
+            };
             let primary = paths.first().cloned().unwrap_or_else(|| PathBuf::from("."));
             let project = Project::for_paths(&paths);
             let built = build_engine_and_config(
@@ -1766,7 +2072,15 @@ fn run() -> Result<ExitCode> {
                 include_ignored: false,
                 redact: common.redact,
             };
-            return finish_git(&common, built, project.root, &path, opts, menu_base, initial_menu);
+            return finish_git(
+                &common,
+                built,
+                project.root,
+                &path,
+                opts,
+                menu_base,
+                initial_menu,
+            );
         }
         Commands::Tui {
             paths,
@@ -1794,12 +2108,8 @@ fn run() -> Result<ExitCode> {
             no_baseline,
             threads,
         } => {
-            let git_mode = git
-                || staged
-                || all
-                || max_commits.is_some()
-                || rev.is_some()
-                || since.is_some();
+            let git_mode =
+                git || staged || all || max_commits.is_some() || rev.is_some() || since.is_some();
             if git_mode && paths.len() > 1 {
                 bail!("git mode accepts a single repository path");
             }
@@ -1839,6 +2149,86 @@ fn run() -> Result<ExitCode> {
             };
             return launch_tui_menu(paths, initial_menu, menu_base);
         }
+        Commands::Exfil(args) => {
+            let engine = RuleEngine::build(true, vec![])?;
+            let scan_cfg = ScanConfig {
+                max_file_size: args.max_file_size,
+                scan_archives: false,
+                scan_mail: false,
+                include_ignored: true,
+                ..ScanConfig::default()
+            };
+            let opts = ExfilOptions {
+                targets: args.paths,
+                output: args.output,
+                profiles: args.profiles,
+                include: args.include,
+                exclude: args.exclude,
+                max_file_size: args.max_file_size,
+                max_total_size: args.max_total_size,
+                scan: !args.no_scan,
+                archive: args.archive || args.split.is_some(),
+                split: args.split,
+                gpg_recipient: args.gpg_recipient,
+                age_recipient: args.age_recipient,
+                manifest_formats: args.manifest_formats,
+                resume: args.resume,
+                dry_run: args.dry_run,
+                keep_staging: !args.clean_staging,
+                no_prune: args.no_prune,
+                engagement: args.engagement,
+            };
+            let result = collect_exfil(&opts, Some(&engine), Some(&scan_cfg))?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result.manifest)?);
+            } else {
+                let s = &result.manifest.stats;
+                println!(
+                    "{} {} · {} · {} findings{}",
+                    if args.dry_run {
+                        "would collect"
+                    } else {
+                        "✓ collected"
+                    }
+                    .green()
+                    .bold(),
+                    plural(s.collected, "artifact"),
+                    human_size(s.bytes_collected),
+                    s.findings_total,
+                    if s.truncated {
+                        " · truncated at --max-total-size"
+                    } else {
+                        ""
+                    }
+                );
+                if s.duplicates > 0 {
+                    println!(
+                        "  {} duplicate files folded into manifest entries",
+                        s.duplicates
+                    );
+                }
+                if !args.dry_run {
+                    println!(
+                        "  manifest  {}",
+                        printable(&result.manifest_path.display().to_string()).dimmed()
+                    );
+                    if let Some(archive) = &result.archive_path {
+                        println!(
+                            "  archive   {}",
+                            printable(&archive.display().to_string()).dimmed()
+                        );
+                    }
+                    for chunk in &result.chunks {
+                        println!(
+                            "  chunk     {}",
+                            printable(&chunk.display().to_string()).dimmed()
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Update(args) => run_maintenance(true, args)?,
+        Commands::Uninstall(args) => run_maintenance(false, args)?,
         Commands::Hook { action } => {
             run_hook(action)?;
         }
@@ -1853,7 +2243,9 @@ fn run() -> Result<ExitCode> {
             let mut extra_rules = Vec::new();
             let config = config.or_else(|| {
                 let project = Project::containing(Path::new("."));
-                (!no_config).then(|| project.find(CONFIG_CANDIDATES)).flatten()
+                (!no_config)
+                    .then(|| project.find(CONFIG_CANDIDATES))
+                    .flatten()
             });
             if let Some(ref cfg_path) = config {
                 let custom = load_custom_config(cfg_path)?;
@@ -1888,14 +2280,21 @@ fn finish_git(
     menu_base: MenuBaseSettings,
     initial_menu: MenuScanRequest,
 ) -> Result<ExitCode> {
-    let source = if opts.staged { Source::Staged } else { Source::History };
+    let source = if opts.staged {
+        Source::Staged
+    } else {
+        Source::History
+    };
     if !common.quiet
         && source == Source::History
         && opts.rev.is_none()
         && !opts.all_refs
         && is_unborn(path)
     {
-        note!("{} has no commits yet", printable(&path.display().to_string()));
+        note!(
+            "{} has no commits yet",
+            printable(&path.display().to_string())
+        );
     }
     let paths = vec![path.to_path_buf()];
     finish(
@@ -1941,7 +2340,11 @@ fn print_rules(engine: &RuleEngine) -> Result<()> {
     let mut out = BufWriter::new(stdout.lock());
 
     // Group cleanly into one section per category regardless of rule order.
-    for cat in [RuleCategory::Secret, RuleCategory::Financial, RuleCategory::Pii] {
+    for cat in [
+        RuleCategory::Secret,
+        RuleCategory::Financial,
+        RuleCategory::Pii,
+    ] {
         let group: Vec<_> = engine
             .rules
             .iter()
@@ -1995,7 +2398,11 @@ fn main() -> ExitCode {
         Err(err) if is_broken_pipe(&err) => ExitCode::SUCCESS,
         Err(err) => {
             // May quote a scanned project's own config.
-            note!("{} {}", "error:".red().bold(), printable_block(&format!("{err:#}")));
+            note!(
+                "{} {}",
+                "error:".red().bold(),
+                printable_block(&format!("{err:#}"))
+            );
             ExitCode::from(2)
         }
     }

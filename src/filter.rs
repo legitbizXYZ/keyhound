@@ -65,12 +65,10 @@ const SKIPPED_FILENAMES: &[&str] = &[
 ];
 
 const SKIPPED_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tiff", "svg",
-    "woff", "woff2", "ttf", "otf", "eot",
-    "pdf", "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "jar", "war", "whl",
-    "exe", "dll", "so", "dylib", "o", "a", "wasm", "pyc", "class",
-    "mp3", "mp4", "mov", "avi", "mkv", "wav", "flac",
-    "sqlite", "db", "parquet",
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tiff", "svg", "woff", "woff2", "ttf",
+    "otf", "eot", "pdf", "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "jar", "war", "whl", "exe",
+    "dll", "so", "dylib", "o", "a", "wasm", "pyc", "class", "mp3", "mp4", "mov", "avi", "mkv",
+    "wav", "flac", "sqlite", "db", "parquet",
 ];
 
 /// Returns true if the path should be skipped by default based on filename or extension.
@@ -188,9 +186,7 @@ pub(crate) fn is_likely_placeholder_full(
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
             && rest.len() < 40
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && !(has_lower && has_upper && has_digit && !rest.contains('_'))
     });
     if trimmed.starts_with("${")
@@ -269,9 +265,7 @@ fn has_angle_placeholder(s: &str) -> bool {
             && trimmed
                 .bytes()
                 .all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-' | b' '));
-        let all_upper = trimmed
-            .bytes()
-            .any(|b| b.is_ascii_uppercase())
+        let all_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase())
             && !trimmed.bytes().any(|b| b.is_ascii_lowercase());
         let has_sep = trimmed.bytes().any(|b| matches!(b, b'_' | b'-' | b' '));
         let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
@@ -289,9 +283,28 @@ fn has_angle_placeholder(s: &str) -> bool {
 /// themselves (`self.password = password`).
 pub(crate) fn is_loose_password_noise(value: &str) -> bool {
     const WORDS: &[&str] = &[
-        "true", "false", "null", "none", "undefined", "empty", "required", "optional",
-        "enabled", "disabled", "default", "pass", "password", "passwd", "secret",
-        "secret_key", "secretkey", "api_key", "apikey", "auth_token", "authtoken", "token",
+        "true",
+        "false",
+        "null",
+        "none",
+        "undefined",
+        "empty",
+        "required",
+        "optional",
+        "enabled",
+        "disabled",
+        "default",
+        "pass",
+        "password",
+        "passwd",
+        "secret",
+        "secret_key",
+        "secretkey",
+        "api_key",
+        "apikey",
+        "auth_token",
+        "authtoken",
+        "token",
     ];
     let v = value.trim();
     if WORDS.iter().any(|w| v.eq_ignore_ascii_case(w)) {
@@ -335,14 +348,22 @@ mod tests {
         assert!(is_likely_placeholder("$MY_API_KEY"));
         assert!(is_likely_placeholder("AKIAIOSFODNN7EXAMPLE"));
         assert!(is_likely_placeholder("aaaaaaaaaaaaaaaaaaaa"));
-        assert!(!is_likely_placeholder("ghp_9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ"));
+        assert!(!is_likely_placeholder(
+            "ghp_9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ"
+        ));
         assert!(!is_likely_placeholder("$3cr3t!P@ssw0rd99"));
         assert!(!is_likely_placeholder_opts(
-            concat!("https://hooks.slack.com/", "services/T9X7K2M4P/B8Q1R3T5V/9xK2mP7qR4tV8wZ1bN5cD3fG"),
+            concat!(
+                "https://hooks.slack.com/",
+                "services/T9X7K2M4P/B8Q1R3T5V/9xK2mP7qR4tV8wZ1bN5cD3fG"
+            ),
             false
         ));
         assert!(is_likely_placeholder_opts(
-            concat!("https://hooks.slack.com/", "services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"),
+            concat!(
+                "https://hooks.slack.com/",
+                "services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
+            ),
             false
         ));
     }

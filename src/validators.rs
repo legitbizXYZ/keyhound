@@ -105,9 +105,7 @@ fn matches_card_network(d: &[u8]) -> bool {
         return true;
     }
     // Discover: 6011, 65, or 644-649, length 16 or 19
-    if (len == 16 || len == 19)
-        && (p4 == 6011 || p2 == 65 || (6440..=6499).contains(&p4))
-    {
+    if (len == 16 || len == 19) && (p4 == 6011 || p2 == 65 || (6440..=6499).contains(&p4)) {
         return true;
     }
     // JCB: 3528-3589, length 16-19
@@ -130,8 +128,17 @@ pub fn validate_us_ssn(raw: &str) -> bool {
     // Known example/advertising SSNs
     if matches!(
         digits.as_str(),
-        "123456789" | "987654321" | "078051120" | "219099999" | "111111111" | "222222222"
-            | "333333333" | "444444444" | "555555555" | "777777777" | "888888888"
+        "123456789"
+            | "987654321"
+            | "078051120"
+            | "219099999"
+            | "111111111"
+            | "222222222"
+            | "333333333"
+            | "444444444"
+            | "555555555"
+            | "777777777"
+            | "888888888"
     ) {
         return false;
     }
@@ -218,8 +225,12 @@ pub fn validate_email(raw: &str) -> bool {
         || domain.contains('@')
         || !domain.contains('.')
         || domain.split('.').any(str::is_empty)
-        || local.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || local
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || domain
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return false;
     }
@@ -442,7 +453,9 @@ mod tests {
         // Checksum break: last word swapped.
         assert!(!validate_bip39(&twelve.replace("about", "above")));
         // In-wordlist words, bad checksum.
-        assert!(!validate_bip39("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo"));
+        assert!(!validate_bip39(
+            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo"
+        ));
         // Wrong word counts / unknown word.
         assert!(!validate_bip39(&["abandon"; 11].join(" ")));
         assert!(!validate_bip39(&twelve.replace("about", "abouts")));
@@ -469,7 +482,9 @@ mod tests {
         let t24 = format!("{} art", ["abandon"; 23].join(" "));
         let spans = find_bip39(&t24);
         assert_eq!(spans, vec![(0, t24.len())]);
-        assert!(find_bip39("seed phrase and some other ordinary words here for a while ok").is_empty());
+        assert!(
+            find_bip39("seed phrase and some other ordinary words here for a while ok").is_empty()
+        );
     }
 
     #[test]

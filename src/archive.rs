@@ -382,7 +382,10 @@ fn scan_tar_stream<R: Read>(
             }
             Err(_) if index == 0 => return None,
             Err(_) => {
-                result.not_scanned(display_path, "corrupt or truncated, remaining entries not read");
+                result.not_scanned(
+                    display_path,
+                    "corrupt or truncated, remaining entries not read",
+                );
                 break;
             }
         };

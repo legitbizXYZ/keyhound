@@ -10,8 +10,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
-const SEED: &str =
-    "legal winner thank year wave sausage worth useful legal winner thank yellow";
+const SEED: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
 fn ghp() -> String {
     format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ")
@@ -86,8 +85,12 @@ fn per_line_preview_redacts_seed_phrase_on_same_line() {
 
 #[test]
 fn per_line_preview_redacts_fragment_of_multiline_seed_phrase() {
-    let body = format!("{}\nt={}\n", SEED.replacen("sausage ", "sausage\n", 1), ghp())
-        .replace("yellow\n", "yellow ");
+    let body = format!(
+        "{}\nt={}\n",
+        SEED.replacen("sausage ", "sausage\n", 1),
+        ghp()
+    )
+    .replace("yellow\n", "yellow ");
     let f = scan_one("f", &body);
     assert!(rule_ids(&f).contains(&"github-pat"), "{f:?}");
     assert_no_leak(&f, &["worth useful", "winner thank"]);
@@ -178,7 +181,10 @@ fn no_redact_still_shows_the_surrounding_line() {
         ..Default::default()
     };
     let r = scan_with(&[("f", &format!("token={} # note\n", ghp()))], false, &cfg);
-    assert_eq!(r.findings[0].line_preview, format!("token={} # note", ghp()));
+    assert_eq!(
+        r.findings[0].line_preview,
+        format!("token={} # note", ghp())
+    );
 }
 
 #[test]
@@ -201,7 +207,12 @@ fn pretty_output_strips_terminal_escape_sequences() {
 fn many_findings_on_one_long_line_stay_fast() {
     // Was O(findings^2 * line length): 105 KB took 86 s in a release build.
     let body: Vec<String> = (0..4000)
-        .map(|i| format!("{{\"id\":{i},\"email\":\"person{i}@corp{}-mail.com\"}}", i % 97))
+        .map(|i| {
+            format!(
+                "{{\"id\":{i},\"email\":\"person{i}@corp{}-mail.com\"}}",
+                i % 97
+            )
+        })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -225,7 +236,10 @@ fn many_findings_on_one_long_line_stay_fast() {
 #[test]
 fn baselining_one_email_does_not_suppress_every_other_one() {
     let r = scan_with(
-        &[("c.txt", "a: jane.doe@acme-bank.com\nb: sam.lee@other-corp.com\n")],
+        &[(
+            "c.txt",
+            "a: jane.doe@acme-bank.com\nb: sam.lee@other-corp.com\n",
+        )],
         true,
         &ScanConfig::default(),
     );
@@ -237,7 +251,10 @@ fn baselining_one_email_does_not_suppress_every_other_one() {
 #[test]
 fn email_inside_a_connection_string_is_not_a_second_finding() {
     let r = scan_with(
-        &[(".env", "DB=postgres://admin:S3cr3tP4ssW0rd99@db.internal:5432/prod\n")], // gitleaks:allow (test fixture)
+        &[(
+            ".env",
+            "DB=postgres://admin:S3cr3tP4ssW0rd99@db.internal:5432/prod\n",
+        )], // gitleaks:allow (test fixture)
         true,
         &ScanConfig::default(),
     );
@@ -282,7 +299,12 @@ fn anthropic_oauth_tokens_are_detected() {
 
 #[test]
 fn prefixed_variable_names_are_seen_by_the_generic_rule() {
-    for name in ["MY_SERVICE_API_KEY", "app.client_secret", "stripeApiKey", "prod-db-password"] {
+    for name in [
+        "MY_SERVICE_API_KEY",
+        "app.client_secret",
+        "stripeApiKey",
+        "prod-db-password",
+    ] {
         let body = format!("{name} = \"q9X!mP7#kR4$vT8&wZ2*nB5@cD3\"\n");
         assert_eq!(
             rule_ids(&scan_one("f", &body)),
@@ -341,8 +363,15 @@ fn password_manager_exports_from_every_common_tool_are_detected() {
 
 #[test]
 fn csv_headers_without_credential_columns_are_not_password_exports() {
-    for header in ["name,url,username,email", "id,title,url,notes", "user,password_changed_at"] {
-        assert!(scan_one("x.csv", &format!("{header}\n1,2,3,4\n")).is_empty(), "{header}");
+    for header in [
+        "name,url,username,email",
+        "id,title,url,notes",
+        "user,password_changed_at",
+    ] {
+        assert!(
+            scan_one("x.csv", &format!("{header}\n1,2,3,4\n")).is_empty(),
+            "{header}"
+        );
     }
 }
 
@@ -389,7 +418,9 @@ fn rule_with_out_of_range_secret_group_is_rejected() {
     spec.id = "oob".into();
     spec.pattern = "ZZZ_[a-z0-9]+".into();
     spec.secret_group = 1;
-    let err = RuleEngine::build(false, vec![spec]).err().expect("must be rejected");
+    let err = RuleEngine::build(false, vec![spec])
+        .err()
+        .expect("must be rejected");
     assert!(format!("{err:#}").contains("secret_group"), "{err:#}");
 }
 
@@ -406,12 +437,21 @@ fn git(dir: &Path, args: &[&str]) -> Output {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .output()
         .expect("git must be installed");
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     out
 }
 
@@ -446,7 +486,10 @@ fn redacting_through_a_symlink_edits_the_real_file() {
     fs::write(&real, format!("GH={}\n", ghp())).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
     app_for(&link).redact_selected_in_place().unwrap();
-    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_to_string(&real).unwrap(), "GH=[REDACTED]\n");
 }
 
@@ -457,7 +500,10 @@ fn redacting_removes_every_occurrence_on_the_line() {
     fs::write(&p, format!("A={0} B={0}\n", ghp())).unwrap();
     let mut app = app_for(d.path());
     app.redact_selected_in_place().unwrap();
-    assert_eq!(fs::read_to_string(&p).unwrap(), "A=[REDACTED] B=[REDACTED]\n");
+    assert_eq!(
+        fs::read_to_string(&p).unwrap(),
+        "A=[REDACTED] B=[REDACTED]\n"
+    );
     assert!(app.statuses.iter().all(|s| *s == TriageStatus::Cleaned));
 }
 
@@ -477,7 +523,11 @@ fn redacting_also_resolves_findings_nested_in_the_removed_value() {
     app.list_state.select(Some(pos));
     app.redact_selected_in_place().unwrap();
     assert_eq!(fs::read_to_string(&p).unwrap(), "DB=[REDACTED]\n");
-    assert!(app.statuses.iter().all(|s| *s == TriageStatus::Cleaned), "{:?}", app.statuses);
+    assert!(
+        app.statuses.iter().all(|s| *s == TriageStatus::Cleaned),
+        "{:?}",
+        app.statuses
+    );
 }
 
 #[test]
@@ -498,14 +548,21 @@ fn redacting_a_multiline_value_keeps_later_findings_editable() {
     let i = pos(&app, "github-pat");
     app.list_state.select(Some(i));
     app.redact_selected_in_place().unwrap();
-    assert_eq!(fs::read_to_string(&p).unwrap(), "legal **** yellow\nGH=[REDACTED]\n");
+    assert_eq!(
+        fs::read_to_string(&p).unwrap(),
+        "legal **** yellow\nGH=[REDACTED]\n"
+    );
 }
 
 #[test]
 fn utf16_files_that_cannot_round_trip_are_left_alone() {
     let d = TempDir::new().unwrap();
     let p = d.path().join("a.ps1");
-    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let utf16 = |s: &str| {
+        s.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
     let mut b = vec![0xFF, 0xFE];
     b.extend(utf16(&format!("k={}\n", ghp())));
     b.extend([0x00, 0xD8]); // lone surrogate
@@ -519,30 +576,54 @@ fn utf16_files_that_cannot_round_trip_are_left_alone() {
 fn saving_keeps_accepted_fingerprints_the_user_did_not_touch() {
     // `keyhound tui --no-baseline`, ignore one thing, `s`: must not wipe the rest.
     let d = TempDir::new().unwrap();
-    fs::write(d.path().join("a.env"), format!("A={}\nB={}\n", ghp(), ghp2())).unwrap();
+    fs::write(
+        d.path().join("a.env"),
+        format!("A={}\nB={}\n", ghp(), ghp2()),
+    )
+    .unwrap();
     let mut app = app_for(d.path());
     let keep = app.report.findings[0].fingerprint.clone();
     let bl = d.path().join("keyhound-baseline.json");
-    Baseline { fingerprints: [keep.clone()].into() }.save_to_path(&bl).unwrap();
+    Baseline {
+        fingerprints: [keep.clone()].into(),
+    }
+    .save_to_path(&bl)
+    .unwrap();
     app.move_next();
     app.toggle_ignore_selected();
     app.save_baseline(&bl).unwrap();
     let saved = Baseline::from_report_json(&fs::read_to_string(&bl).unwrap()).unwrap();
-    assert!(saved.contains(&keep) && saved.fingerprints.len() == 2, "{saved:?}");
+    assert!(
+        saved.contains(&keep) && saved.fingerprints.len() == 2,
+        "{saved:?}"
+    );
 }
 
 #[test]
 fn baselined_findings_can_be_reviewed_and_unignored_in_a_later_session() {
     let d = TempDir::new().unwrap();
-    fs::write(d.path().join("a.env"), format!("A={}\nB={}\n", ghp(), ghp2())).unwrap();
+    fs::write(
+        d.path().join("a.env"),
+        format!("A={}\nB={}\n", ghp(), ghp2()),
+    )
+    .unwrap();
     let app = app_for(d.path());
     let fp = app.report.findings[0].fingerprint.clone();
     let bl = d.path().join("keyhound-baseline.json");
-    Baseline { fingerprints: [fp.clone(), "unrelated".into()].into() }.save_to_path(&bl).unwrap();
+    Baseline {
+        fingerprints: [fp.clone(), "unrelated".into()].into(),
+    }
+    .save_to_path(&bl)
+    .unwrap();
 
-    let mut app = app_for(d.path()).with_baseline(Some(bl.clone()), [fp.clone(), "unrelated".into()].into());
+    let mut app =
+        app_for(d.path()).with_baseline(Some(bl.clone()), [fp.clone(), "unrelated".into()].into());
     assert_eq!(app.statuses, [TriageStatus::Ignored, TriageStatus::Open]);
-    assert_eq!(app.filtered_indices, [1], "accepted findings are out of the way by default");
+    assert_eq!(
+        app.filtered_indices,
+        [1],
+        "accepted findings are out of the way by default"
+    );
     assert!(!app.unsaved_baseline);
 
     app.cycle_triage_filter(); // open -> triaged
@@ -550,19 +631,30 @@ fn baselined_findings_can_be_reviewed_and_unignored_in_a_later_session() {
     app.toggle_ignore_selected();
     app.save_baseline(&bl).unwrap();
     let saved = Baseline::from_report_json(&fs::read_to_string(&bl).unwrap()).unwrap();
-    assert!(!saved.contains(&fp) && saved.contains("unrelated"), "{saved:?}");
+    assert!(
+        !saved.contains(&fp) && saved.contains("unrelated"),
+        "{saved:?}"
+    );
 }
 
 #[test]
 fn ignoring_applies_to_every_finding_the_baseline_would_suppress() {
     let d = TempDir::new().unwrap();
-    fs::write(d.path().join("a.env"), format!("A={0}\nB={0}\nC={1}\n", ghp(), ghp2())).unwrap();
+    fs::write(
+        d.path().join("a.env"),
+        format!("A={0}\nB={0}\nC={1}\n", ghp(), ghp2()),
+    )
+    .unwrap();
     let mut app = app_for(d.path());
     assert_eq!(app.report.findings.len(), 3);
     app.toggle_ignore_selected();
     assert_eq!(
         app.statuses,
-        [TriageStatus::Ignored, TriageStatus::Ignored, TriageStatus::Open]
+        [
+            TriageStatus::Ignored,
+            TriageStatus::Ignored,
+            TriageStatus::Open
+        ]
     );
 }
 
@@ -572,12 +664,23 @@ fn staged_redaction_says_the_index_still_holds_the_value() {
     git(d.path(), &["init", "-q"]);
     fs::write(d.path().join("a.env"), format!("GH={}\n", ghp())).unwrap();
     git(d.path(), &["add", "-A"]);
-    let opts = GitScanOptions { staged: true, ..Default::default() };
+    let opts = GitScanOptions {
+        staged: true,
+        ..Default::default()
+    };
     let r = scan_git(d.path(), &engine(false), &ScanConfig::default(), &opts).unwrap();
     let mut app = TuiApp::new(r, d.path().to_path_buf()).with_staged(true);
     app.redact_selected_in_place().unwrap();
-    assert!(app.status_message.contains("git add"), "{}", app.status_message);
-    assert_eq!(scan_git_default(d.path(), true).len(), 1, "index is untouched by design");
+    assert!(
+        app.status_message.contains("git add"),
+        "{}",
+        app.status_message
+    );
+    assert_eq!(
+        scan_git_default(d.path(), true).len(),
+        1,
+        "index is untouched by design"
+    );
 }
 
 #[test]
@@ -616,10 +719,19 @@ fn rescan_reflects_edits_and_keeps_triage_state() {
 fn one_secret_is_one_finding() {
     let npm = format!("{}{}", "npm_", "aBcD3fGh1JkLm9NoPqRs7TuVwXy5Z0123456");
     for (line, want) in [
-        (format!("u=https://bob:{}@github.com/x\n", ghp()), "github-pat"),
+        (
+            format!("u=https://bob:{}@github.com/x\n", ghp()),
+            "github-pat",
+        ),
         (format!("Authorization: Bearer {}\n", ghp()), "github-pat"),
-        (format!("//registry.npmjs.org/:_authToken={npm}\n"), "npm-access-token"),
-        (format!("machine h.io login bob password {}\n", ghp()), "github-pat"),
+        (
+            format!("//registry.npmjs.org/:_authToken={npm}\n"),
+            "npm-access-token",
+        ),
+        (
+            format!("machine h.io login bob password {}\n", ghp()),
+            "github-pat",
+        ),
     ] {
         assert_eq!(rule_ids(&scan_one("f", &line)), [want], "{line}");
     }
@@ -637,8 +749,18 @@ fn a_service_account_and_its_key_are_one_finding() {
     let f = scan_one("f", &sa);
     let mut ids = rule_ids(&f);
     ids.sort();
-    assert_eq!(ids, ["gcp-service-account-json", "private-key-pem"], "the unrelated key stays");
-    assert_eq!(f.iter().find(|f| f.rule_id == "private-key-pem").unwrap().line, 2);
+    assert_eq!(
+        ids,
+        ["gcp-service-account-json", "private-key-pem"],
+        "the unrelated key stays"
+    );
+    assert_eq!(
+        f.iter()
+            .find(|f| f.rule_id == "private-key-pem")
+            .unwrap()
+            .line,
+        2
+    );
 }
 
 #[test]
@@ -672,7 +794,11 @@ fn urls_with_an_at_sign_elsewhere_are_not_credentials() {
         "[\"redis://cache:6379\",\"owner99@x.io\"]\n",
         "a='amqp://mq:5672' b='ops99@x.io'\n",
     ] {
-        assert!(scan_one("f", line).is_empty(), "{line}: {:?}", rule_ids(&scan_one("f", line)));
+        assert!(
+            scan_one("f", line).is_empty(),
+            "{line}: {:?}",
+            rule_ids(&scan_one("f", line))
+        );
     }
     let f = scan_one("f", "u=https://bob:p@ssw0rd99x@git.corp.io/x\n");
     assert_eq!(f[0].raw_secret, "p@ssw0rd99x");
@@ -681,17 +807,52 @@ fn urls_with_an_at_sign_elsewhere_are_not_credentials() {
 #[test]
 fn provider_tokens_that_were_missed_are_detected() {
     for (line, want) in [
-        (format!("secretAccessKey: '{}',\n", "wJalrXUtnFEMIK7MDENGbPxRfiCYzq9Zk2Lm4NpT"), "aws-secret-access-key"),
-        (format!("CLOUDFLARE_API_KEY={}\n", "1a2b3c4d5e6f7081920a1b2c3d4e5f60718a9"), "cloudflare-api-token"),
-        (format!("T={}{}\n", "ghp_", "9xK2mP7qR4ToDo1bN5cD3fG6hJ0kL2mN4pQx"), "github-pat"),
-        (format!("T={}{}\n", "ghs_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ9xK2mP7qR4tV8wZ1bN5c"), "github-pat"),
-        (format!("//npm.corp.io/:_authToken = {}\n", "Zk4mQ7xW2pL9vB3nT6yH"), "npmrc-authtoken"),
+        (
+            format!(
+                "secretAccessKey: '{}',\n",
+                "wJalrXUtnFEMIK7MDENGbPxRfiCYzq9Zk2Lm4NpT"
+            ),
+            "aws-secret-access-key",
+        ),
+        (
+            format!(
+                "CLOUDFLARE_API_KEY={}\n",
+                "1a2b3c4d5e6f7081920a1b2c3d4e5f60718a9"
+            ),
+            "cloudflare-api-token",
+        ),
+        (
+            format!("T={}{}\n", "ghp_", "9xK2mP7qR4ToDo1bN5cD3fG6hJ0kL2mN4pQx"),
+            "github-pat",
+        ),
+        (
+            format!(
+                "T={}{}\n",
+                "ghs_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ9xK2mP7qR4tV8wZ1bN5c"
+            ),
+            "github-pat",
+        ),
+        (
+            format!("//npm.corp.io/:_authToken = {}\n", "Zk4mQ7xW2pL9vB3nT6yH"),
+            "npmrc-authtoken",
+        ),
     ] {
         assert_eq!(rule_ids(&scan_one("f", &line)), [want], "{line}");
     }
     // ...while an actual placeholder is still one.
-    assert!(scan_one("f", &format!("T={}{}\n", "glpat-", "todo-9xK2mP7qR4tV8wZ1bN5cD3")).is_empty());
-    assert_eq!(scan_one("f", &format!("T={}{}\n", "glpat-", "9xK2mP7qR4tV8wZ1bN5cD3")).len(), 1);
+    assert!(scan_one(
+        "f",
+        &format!("T={}{}\n", "glpat-", "todo-9xK2mP7qR4tV8wZ1bN5cD3")
+    )
+    .is_empty());
+    assert_eq!(
+        scan_one(
+            "f",
+            &format!("T={}{}\n", "glpat-", "9xK2mP7qR4tV8wZ1bN5cD3")
+        )
+        .len(),
+        1
+    );
 }
 
 #[test]
@@ -732,7 +893,9 @@ fn tokens_longer_than_the_old_line_window_overlap_are_detected() {
         const A: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 A[(s >> 33) as usize % A.len()] as char
             })
             .collect()
@@ -748,14 +911,26 @@ fn tokens_longer_than_the_old_line_window_overlap_are_detected() {
 
 #[test]
 fn a_new_key_at_a_baselined_path_is_a_new_finding() {
-    let key = |body: &str| format!("-----BEGIN RSA {0} KEY-----\n{body}\n-----END RSA {0} KEY-----\n", "PRIVATE");
+    let key = |body: &str| {
+        format!(
+            "-----BEGIN RSA {0} KEY-----\n{body}\n-----END RSA {0} KEY-----\n",
+            "PRIVATE"
+        )
+    };
     let a = scan_one("k.pem", &key("MIIEpAIBAAKCAQEA1111aaaaBBBB"));
-    let same = scan_one("k.pem", &key("MIIEpAIBAAKCAQEA1111aaaaBBBB").replace('\n', "\r\n"));
+    let same = scan_one(
+        "k.pem",
+        &key("MIIEpAIBAAKCAQEA1111aaaaBBBB").replace('\n', "\r\n"),
+    );
     let b = scan_one("k.pem", &key("MIIEpAIBAAKCAQEA2222ccccDDDD"));
-    assert_eq!(a[0].fingerprint, same[0].fingerprint, "line endings do not matter");
+    assert_eq!(
+        a[0].fingerprint, same[0].fingerprint,
+        "line endings do not matter"
+    );
     assert_ne!(a[0].fingerprint, b[0].fingerprint);
 
-    let wallet = |c: &str| format!("{{\"crypto\":{{\"ciphertext\":\"{c}\",\"kdf\":\"scrypt\"}}}}\n");
+    let wallet =
+        |c: &str| format!("{{\"crypto\":{{\"ciphertext\":\"{c}\",\"kdf\":\"scrypt\"}}}}\n");
     let a = scan_one("w.json", &wallet("5318b4d5bcd28de64ee5559e671353e1"));
     let b = scan_one("w.json", &wallet("aaaab4d5bcd28de64ee5559e671353e1"));
     assert_ne!(a[0].fingerprint, b[0].fingerprint);
@@ -769,7 +944,10 @@ fn unkeyed_fingerprints_never_hash_export_rows() {
     let a = scan_one("pw.csv", &csv("hunter2"));
     let b = scan_one("pw.csv", &csv("hunter3"));
     assert_eq!(a[0].fingerprint, b[0].fingerprint);
-    let keyed = ScanConfig { fingerprint_key: Some(b"k".to_vec()), ..Default::default() };
+    let keyed = ScanConfig {
+        fingerprint_key: Some(b"k".to_vec()),
+        ..Default::default()
+    };
     let a = scan_with(&[("pw.csv", &csv("hunter2"))], false, &keyed).findings;
     let b = scan_with(&[("pw.csv", &csv("hunter3"))], false, &keyed).findings;
     assert_ne!(a[0].fingerprint, b[0].fingerprint);
@@ -780,20 +958,50 @@ fn hostile_inputs_do_not_hang_the_scanner() {
     let e = engine(true);
     let repeat = |s: &str| s.repeat(600_000 / s.len());
     for (what, body) in [
-        ("many pem headers", repeat(&format!("-----BEGIN RSA {} KEY-----", "PRIVATE"))),
-        ("many pem headers, one per line", repeat(&format!("-----BEGIN RSA {} KEY-----\n", "PRIVATE"))),
-        ("open crypto objects", repeat("\"crypto\":{\"ciphertext\":\"aaaaaaaaaaaaaaaa\",\"kdf\":\"scrypt\"")),
-        ("closed crypto objects", repeat("\"crypto\":{\"ciphertext\":\"aaaaaaaaaaaaaaaa\",\"kdf\":\"scrypt\"},")),
-        ("crypto without kdf", repeat("\"crypto\":{\"ciphertext\":\"aaaaaaaaaaaaaaaa\",")),
-        ("items with logins", repeat("\"items\":[{\"login\":{\"password\":\"")),
-        ("items with logins, no password", repeat("\"items\":[{\"login\":{")),
+        (
+            "many pem headers",
+            repeat(&format!("-----BEGIN RSA {} KEY-----", "PRIVATE")),
+        ),
+        (
+            "many pem headers, one per line",
+            repeat(&format!("-----BEGIN RSA {} KEY-----\n", "PRIVATE")),
+        ),
+        (
+            "open crypto objects",
+            repeat("\"crypto\":{\"ciphertext\":\"aaaaaaaaaaaaaaaa\",\"kdf\":\"scrypt\""),
+        ),
+        (
+            "closed crypto objects",
+            repeat("\"crypto\":{\"ciphertext\":\"aaaaaaaaaaaaaaaa\",\"kdf\":\"scrypt\"},"),
+        ),
+        (
+            "crypto without kdf",
+            repeat("\"crypto\":{\"ciphertext\":\"aaaaaaaaaaaaaaaa\","),
+        ),
+        (
+            "items with logins",
+            repeat("\"items\":[{\"login\":{\"password\":\""),
+        ),
+        (
+            "items with logins, no password",
+            repeat("\"items\":[{\"login\":{"),
+        ),
         ("plain items", repeat("\"items\":[{\"id\":1}],")),
-        ("vault openings", repeat("{\"data\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\",")),
+        (
+            "vault openings",
+            repeat("{\"data\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\","),
+        ),
         ("service accounts", repeat("{\"type\":\"service_account\",")),
         ("export headers", repeat("name,url,username,password\n")),
-        ("export with lone quotes", format!("name,url,username,password\n{}", repeat("a,b,\"c,d\n"))),
+        (
+            "export with lone quotes",
+            format!("name,url,username,password\n{}", repeat("a,b,\"c,d\n")),
+        ),
         ("braces", repeat("{")),
-        ("escaped quotes", repeat("{\\\"data\\\":\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\",")),
+        (
+            "escaped quotes",
+            repeat("{\\\"data\\\":\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\","),
+        ),
         ("emails", repeat("a.b@c.io ")),
         ("connection strings", repeat("redis://:aaaaaa@")),
     ] {
@@ -801,7 +1009,11 @@ fn hostile_inputs_do_not_hang_the_scanner() {
         let mut out = Vec::new();
         keyhound::scanner::scan_text(&body, "f", &e, &ScanConfig::default(), &mut out);
         let took = t.elapsed().as_secs_f64();
-        assert!(took < 6.0, "{what}: {took:.1}s for {} KB", body.len() / 1024);
+        assert!(
+            took < 6.0,
+            "{what}: {took:.1}s for {} KB",
+            body.len() / 1024
+        );
     }
 }
 
@@ -837,15 +1049,28 @@ fn loose_passwords_and_keywords_keep_scans_fast() {
     let e = RuleEngine::build(true, extra).unwrap();
     let repeat = |s: &str| s.repeat(600_000 / s.len());
     for (what, body) in [
-        ("pem headers", repeat(&format!("-----BEGIN RSA {} KEY-----", "PRIVATE"))),
-        ("code", repeat("let x = foo(bar, \"baz\"); // some words, server=host;\n")),
-        ("config", repeat("password = summer2024\napi_key: abcdefgh1234\nuser = bob\n")),
+        (
+            "pem headers",
+            repeat(&format!("-----BEGIN RSA {} KEY-----", "PRIVATE")),
+        ),
+        (
+            "code",
+            repeat("let x = foo(bar, \"baz\"); // some words, server=host;\n"),
+        ),
+        (
+            "config",
+            repeat("password = summer2024\napi_key: abcdefgh1234\nuser = bob\n"),
+        ),
     ] {
         let t = std::time::Instant::now();
         let mut out = Vec::new();
         keyhound::scanner::scan_text(&body, "f", &e, &ScanConfig::default(), &mut out);
         let took = t.elapsed().as_secs_f64();
-        assert!(took < 4.0, "{what}: {took:.1}s for {} KB", body.len() / 1024);
+        assert!(
+            took < 4.0,
+            "{what}: {took:.1}s for {} KB",
+            body.len() / 1024
+        );
     }
 }
 
@@ -912,7 +1137,10 @@ fn commit_subject_redacts_repeated_copies_and_inline_pem() {
     let findings = scan_git_default(d.path(), false);
     assert!(!findings.is_empty());
     let subj = &findings[0].commit.as_ref().unwrap().subject;
-    assert!(!subj.contains("Xk9!mP2$vL7@nQ4#"), "leaked copy in subject: {subj}");
+    assert!(
+        !subj.contains("Xk9!mP2$vL7@nQ4#"),
+        "leaked copy in subject: {subj}"
+    );
 }
 
 #[test]
@@ -945,7 +1173,11 @@ fn validators_and_custom_urls_do_not_drop_valid_matches() {
     let r = scan_with(&[("data.txt", body)], true, &ScanConfig::default());
     let ids = rule_ids(&r.findings);
     assert!(ids.contains(&"credit-card-number"), "{ids:?}");
-    assert_eq!(ids.iter().filter(|&&id| id == "phone-number").count(), 2, "{ids:?}");
+    assert_eq!(
+        ids.iter().filter(|&&id| id == "phone-number").count(),
+        2,
+        "{ids:?}"
+    );
     assert!(ids.contains(&"iban-account-number"), "{ids:?}");
     assert!(ids.contains(&"us-bank-routing-number"), "{ids:?}");
 
@@ -1030,7 +1262,10 @@ fn mail_base64_rfc822_and_skipped_archive_budget_and_oversized_first_line() {
         ..Default::default()
     };
     let r3 = scan_with(&[("huge_hdr.eml", &long_hdr)], false, &tiny);
-    assert!(!r3.stats.unscanned.is_empty(), "oversized line 1 must be recorded as unscanned");
+    assert!(
+        !r3.stats.unscanned.is_empty(),
+        "oversized line 1 must be recorded as unscanned"
+    );
 }
 
 #[test]
@@ -1048,21 +1283,33 @@ fn git_skips_title_cased_co_authored_by_trailers() {
             "feat: thing\n\nCo-Authored-By: Jane Doe <jane.doe@corp-mail.com>\nSigned-Off-By: Bob <bob@corp-mail.com>",
         ],
     );
-    let r = scan_git(d.path(), &engine(true), &ScanConfig::default(), &GitScanOptions::default())
-        .unwrap();
+    let r = scan_git(
+        d.path(),
+        &engine(true),
+        &ScanConfig::default(),
+        &GitScanOptions::default(),
+    )
+    .unwrap();
     assert!(r.findings.is_empty(), "{:?}", r.findings);
 }
 
 #[test]
 fn pretty_output_sanitizes_control_escapes_in_rule_id() {
     use keyhound::output::{render_report, OutputFormat};
-    let mut r = scan_with(&[("f", &format!("GH={}\n", ghp()))], false, &ScanConfig::default());
+    let mut r = scan_with(
+        &[("f", &format!("GH={}\n", ghp()))],
+        false,
+        &ScanConfig::default(),
+    );
     r.findings[0].rule_id = "evil\u{1b}]0;PWNED\u{7}".into();
     colored::control::set_override(false);
     let mut out = Vec::new();
     render_report(&r, OutputFormat::Pretty, &[], &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
 }
 
 #[test]
@@ -1098,7 +1345,11 @@ fn scan_paths_scans_multiple_directories_and_files_in_parallel_with_progress() {
     assert!(progress.bytes_scanned.load(Ordering::Relaxed) > 0);
     // Every finding path from multi-target scan resolves directly on disk.
     for f in &report.findings {
-        assert!(Path::new(&f.path).is_file(), "finding path must exist on disk: {}", f.path);
+        assert!(
+            Path::new(&f.path).is_file(),
+            "finding path must exist on disk: {}",
+            f.path
+        );
     }
 }
 
@@ -1127,7 +1378,10 @@ fn cli_scan_accepts_multiple_directories_and_bare_command_defaults_to_tui() {
     // Running bare `keyhound` on a non-TTY asks for an interactive terminal (proving TUI is default).
     let bare = Command::new(bin).output().unwrap();
     let err = String::from_utf8_lossy(&bare.stderr);
-    assert!(err.contains("interactive terminal"), "expected TUI default error, got: {err}");
+    assert!(
+        err.contains("interactive terminal"),
+        "expected TUI default error, got: {err}"
+    );
 }
 
 fn encode_b64(input: &[u8]) -> String {
@@ -1140,8 +1394,16 @@ fn encode_b64(input: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -1173,7 +1435,10 @@ fn rule_fixes_quoted_conn_str_cli_case_curl_and_loose_urls() {
     use keyhound::rules::loose_password_rule;
 
     let f = scan_one("db.ini", "Server=db;Pwd=\"Str0ng!Pass9\";\n");
-    assert!(rule_ids(&f).contains(&"connection-string-password"), "{f:?}");
+    assert!(
+        rule_ids(&f).contains(&"connection-string-password"),
+        "{f:?}"
+    );
 
     assert!(scan_one("sh.sh", "sshpass -P \"Passphrase:\" ssh host\n").is_empty());
     assert!(scan_one("sh.sh", "mysql -P33060a db\n").is_empty());
@@ -1183,7 +1448,10 @@ fn rule_fixes_quoted_conn_str_cli_case_curl_and_loose_urls() {
         "curl -u a@acme.org:Str0ng!Pass9 https://x.example\n",
     ] {
         let f = scan_one("sh.sh", line);
-        assert!(rule_ids(&f).contains(&"cli-inline-password"), "{line}: {f:?}");
+        assert!(
+            rule_ids(&f).contains(&"cli-inline-password"),
+            "{line}: {f:?}"
+        );
     }
 
     let loose_eng = RuleEngine::build_with_options(
@@ -1196,15 +1464,23 @@ fn rule_fixes_quoted_conn_str_cli_case_curl_and_loose_urls() {
     )
     .unwrap();
     let d = TempDir::new().unwrap();
-    fs::write(d.path().join("cfg.ini"), "password = \"https://acme.org/reset\"\n").unwrap();
+    fs::write(
+        d.path().join("cfg.ini"),
+        "password = \"https://acme.org/reset\"\n",
+    )
+    .unwrap();
     let rep = scan_path(d.path(), &loose_eng, &ScanConfig::default()).unwrap();
-    assert!(!rule_ids(&rep.findings).contains(&"loose-password-assignment"), "{:?}", rep.findings);
+    assert!(
+        !rule_ids(&rep.findings).contains(&"loose-password-assignment"),
+        "{:?}",
+        rep.findings
+    );
 }
 
 #[test]
 fn own_report_tally_and_redacted_report_with_injected_pem() {
-    use keyhound::output::{render_report, OutputFormat};
     use keyhound::filter::Allowlist;
+    use keyhound::output::{render_report, OutputFormat};
     use regex::Regex;
 
     let d = TempDir::new().unwrap();
@@ -1248,7 +1524,11 @@ fn own_report_tally_and_redacted_report_with_injected_pem() {
     )
     .unwrap();
     let r = scan_path(d_red.path(), &eng, &ScanConfig::default()).unwrap();
-    assert!(rule_ids(&r.findings).contains(&"private-key-pem"), "{:?}", r.findings);
+    assert!(
+        rule_ids(&r.findings).contains(&"private-key-pem"),
+        "{:?}",
+        r.findings
+    );
 }
 
 #[test]
@@ -1277,7 +1557,10 @@ fn archive_nested_gzip_bomb_and_exact_budget_skip() {
     let zeros = vec![0u8; 64 * 1024];
     let inner = make_tar_gz(&[("pad.png", &zeros)]);
     let names: Vec<String> = (0..10).map(|i| format!("n{i}.tar.gz")).collect();
-    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), inner.as_slice())).collect();
+    let entries: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|n| (n.as_str(), inner.as_slice()))
+        .collect();
     let outer = make_tar_gz(&entries);
 
     let d = TempDir::new().unwrap();
@@ -1289,7 +1572,10 @@ fn archive_nested_gzip_bomb_and_exact_budget_skip() {
     };
     let r = scan_path(d.path(), &engine(false), &cfg).unwrap();
     assert!(
-        r.stats.unscanned.iter().any(|u| u.reason.contains("--max-archive-size")),
+        r.stats
+            .unscanned
+            .iter()
+            .any(|u| u.reason.contains("--max-archive-size")),
         "expected archive limit in unscanned, got {:?}",
         r.stats.unscanned
     );
@@ -1340,9 +1626,17 @@ fn mail_unnamed_keys_emlx_padding_qp_rfc822_rfc2231_and_svg() {
     assert_eq!(f.len(), 2, "{f:?}");
 
     let msg = "From: a@b\nSubject: hi\n\nclean body\n";
-    let emlx = format!("  {}\n{}<plist><string>{}</string></plist>\n", msg.len(), msg, ghp());
+    let emlx = format!(
+        "  {}\n{}<plist><string>{}</string></plist>\n",
+        msg.len(),
+        msg,
+        ghp()
+    );
     let f = scan_one("1.emlx", &emlx);
-    assert!(f.is_empty(), "trailing emlx plist should not be scanned: {f:?}");
+    assert!(
+        f.is_empty(),
+        "trailing emlx plist should not be scanned: {f:?}"
+    );
 
     let tok = ghp();
     let qp_rfc822 = format!(
@@ -1350,7 +1644,11 @@ fn mail_unnamed_keys_emlx_padding_qp_rfc822_rfc2231_and_svg() {
          From: a@b\r\n\r\nGH={tok}\r\n"
     );
     let f = scan_one("fwd.eml", &qp_rfc822);
-    assert_eq!(f.len(), 1, "QP message/rfc822 should not double-report: {f:?}");
+    assert_eq!(
+        f.len(),
+        1,
+        "QP message/rfc822 should not double-report: {f:?}"
+    );
 
     let rfc2231 = format!(
         "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
@@ -1509,11 +1807,17 @@ fn emlx_oversized_line_stays_bounded_and_eml_ignores_leading_digit() {
     // neither read the plist nor flag the message as truncated.
     let short_msg = "From: a@b\n\nok";
     let short_hdr = format!("{}\n", short_msg.len());
-    let short_emlx = format!("{short_hdr}{short_msg}<plist>{}</plist>\n", "z".repeat(100_000));
+    let short_emlx = format!(
+        "{short_hdr}{short_msg}<plist>{}</plist>\n",
+        "z".repeat(100_000)
+    );
     let res2 = scan_mail_reader(short_emlx.as_bytes(), "2.emlx", &eng, &small_cfg, 0);
     assert!(res2.findings.is_empty(), "{:?}", res2.findings);
     assert!(res2.unscanned.is_empty(), "{:?}", res2.unscanned);
-    assert_eq!(res2.bytes_scanned, (short_hdr.len() + short_msg.len()) as u64);
+    assert_eq!(
+        res2.bytes_scanned,
+        (short_hdr.len() + short_msg.len()) as u64
+    );
 
     // A non-`.emlx` `.eml` starting with `0\n` must still be scanned.
     let eml = format!("0\nFrom: a@b\n\nGH={tok}\n");

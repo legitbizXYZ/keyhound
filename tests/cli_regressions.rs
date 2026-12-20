@@ -58,7 +58,12 @@ fn git(dir: &Path, args: &[&str]) -> Output {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -103,10 +108,23 @@ fn oversized_text_files_are_reported_as_not_scanned() {
     assert_eq!(un[0]["path"], "dump.sql");
 
     let text = stdout(&kh(d.path(), &["scan", "."]));
-    assert!(text.contains("dump.sql") && text.contains("--max-file-size"), "{text}");
+    assert!(
+        text.contains("dump.sql") && text.contains("--max-file-size"),
+        "{text}"
+    );
     // ... and it is found once the limit allows it.
     let v = json(d.path(), &["scan", ".", "--max-file-size", "9000000"]);
     assert_eq!(rules(&v), ["github-pat"]);
+}
+
+#[test]
+fn scan_without_a_path_defaults_to_the_current_directory() {
+    // Piped (non-terminal) runs never prompt: they keep scanning `.`.
+    let d = TempDir::new().unwrap();
+    write(d.path(), "a.env", &format!("GH={}\n", ghp()));
+    let v = json(d.path(), &["scan"]);
+    assert_eq!(rules(&v), ["github-pat"]);
+    assert_eq!(v["findings"][0]["path"], "a.env");
 }
 
 #[cfg(unix)]
@@ -156,7 +174,9 @@ fn baselined_mail_finding_does_not_come_back_as_its_decoded_copy() {
         ),
     );
     assert_eq!(rules(&json(d.path(), &["scan", "."])).len(), 1);
-    assert!(kh(d.path(), &["scan", ".", "--save-baseline"]).status.success());
+    assert!(kh(d.path(), &["scan", ".", "--save-baseline"])
+        .status
+        .success());
     let v = json(d.path(), &["scan", "."]);
     assert!(rules(&v).is_empty(), "{v}");
 }
@@ -165,7 +185,9 @@ fn baselined_mail_finding_does_not_come_back_as_its_decoded_copy() {
 fn one_baseline_covers_root_subdir_file_and_git_scans() {
     let d = repo();
     write(d.path(), "src/a.env", &format!("GH={}\n", ghp()));
-    assert!(kh(d.path(), &["scan", ".", "--save-baseline"]).status.success());
+    assert!(kh(d.path(), &["scan", ".", "--save-baseline"])
+        .status
+        .success());
     git(d.path(), &["add", "-A"]);
 
     let abs = d.path().join("src/a.env");
@@ -193,7 +215,9 @@ fn one_baseline_covers_root_subdir_file_and_git_scans() {
 fn baseline_saved_from_a_subdirectory_goes_to_the_project_root() {
     let d = repo();
     write(d.path(), "src/a.env", &format!("GH={}\n", ghp()));
-    assert!(kh(d.path(), &["scan", "src", "--save-baseline"]).status.success());
+    assert!(kh(d.path(), &["scan", "src", "--save-baseline"])
+        .status
+        .success());
     assert!(d.path().join("keyhound-baseline.json").is_file());
     assert!(!d.path().join("src/keyhound-baseline.json").exists());
     assert!(rules(&json(d.path(), &["scan", "."])).is_empty());
@@ -206,7 +230,9 @@ fn baselines_written_by_older_versions_for_a_subdirectory_still_apply() {
     write(d.path(), "src/a.env", &format!("GH={}\n", ghp()));
     let plain = TempDir::new().unwrap(); // not a repo: no remapping
     write(plain.path(), "a.env", &format!("GH={}\n", ghp()));
-    assert!(kh(plain.path(), &["scan", ".", "--save-baseline"]).status.success());
+    assert!(kh(plain.path(), &["scan", ".", "--save-baseline"])
+        .status
+        .success());
     let old = plain.path().join("keyhound-baseline.json");
     let v = json(d.path(), &["scan", "src", "-b", old.to_str().unwrap()]);
     assert!(rules(&v).is_empty(), "{v}");
@@ -215,7 +241,11 @@ fn baselines_written_by_older_versions_for_a_subdirectory_still_apply() {
 #[test]
 fn project_config_applies_to_subdirectory_scans() {
     let d = repo();
-    write(d.path(), "src/app.txt", "t = ACME_9xK2mP7qR4tV8wZ1bN5cD3fG\n");
+    write(
+        d.path(),
+        "src/app.txt",
+        "t = ACME_9xK2mP7qR4tV8wZ1bN5cD3fG\n",
+    );
     write(d.path(), "tests/fixtures/k.env", &format!("GH={}\n", ghp()));
     write(
         d.path(),
@@ -240,16 +270,28 @@ fn unknown_config_keys_are_called_out() {
     let o = kh(d.path(), &["scan", "."]);
     assert!(o.status.success());
     let err = stderr(&o);
-    assert!(err.contains("allow_list") && err.contains("entropy"), "{err}");
+    assert!(
+        err.contains("allow_list") && err.contains("entropy"),
+        "{err}"
+    );
 }
 
 #[test]
 fn saving_into_a_report_used_as_baseline_keeps_the_report() {
     let d = TempDir::new().unwrap();
     write(d.path(), "a.env", &format!("GH={}\n", ghp()));
-    assert!(kh(d.path(), &["scan", ".", "-f", "json", "-o", "report.json"]).status.success());
+    assert!(
+        kh(d.path(), &["scan", ".", "-f", "json", "-o", "report.json"])
+            .status
+            .success()
+    );
     write(d.path(), "b.env", &format!("GH={}\n", ghp2()));
-    assert!(kh(d.path(), &["scan", ".", "-b", "report.json", "--save-baseline"]).status.success());
+    assert!(kh(
+        d.path(),
+        &["scan", ".", "-b", "report.json", "--save-baseline"]
+    )
+    .status
+    .success());
     let raw: Value =
         serde_json::from_str(&fs::read_to_string(d.path().join("report.json")).unwrap()).unwrap();
     assert_eq!(raw["findings"].as_array().map(Vec::len), Some(1), "{raw}");
@@ -264,18 +306,27 @@ fn a_corrupt_baseline_is_never_overwritten() {
     write(d.path(), "keyhound-baseline.json", broken);
     let o = kh(d.path(), &["scan", ".", "--no-baseline", "--save-baseline"]);
     assert!(!o.status.success());
-    assert_eq!(fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(), broken);
+    assert_eq!(
+        fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(),
+        broken
+    );
 }
 
 #[test]
 fn git_counts_each_baselined_secret_once() {
     let d = repo();
     for i in 0..4 {
-        let body = if i % 2 == 0 { format!("GH={}\n", ghp()) } else { "x\n".into() };
+        let body = if i % 2 == 0 {
+            format!("GH={}\n", ghp())
+        } else {
+            "x\n".into()
+        };
         write(d.path(), "a", &body);
         commit_all(d.path(), &format!("c{i}"));
     }
-    assert!(kh(d.path(), &["git", ".", "--save-baseline"]).status.success());
+    assert!(kh(d.path(), &["git", ".", "--save-baseline"])
+        .status
+        .success());
     let v = json(d.path(), &["git", "."]);
     assert_eq!(v["stats"]["baselined_count"], 1, "{v}");
 }
@@ -312,14 +363,21 @@ fn gitattributes_cannot_hide_files_from_git_scans() {
     let d = repo();
     write(d.path(), ".gitattributes", "*.env -diff\n*.pem binary\n");
     write(d.path(), "a.env", &format!("GH={}\n", ghp()));
-    write(d.path(), "k.pem", &format!("-----BEGIN RSA {} KEY-----\nabc\n", "PRIVATE"));
+    write(
+        d.path(),
+        "k.pem",
+        &format!("-----BEGIN RSA {} KEY-----\nabc\n", "PRIVATE"),
+    );
     git(d.path(), &["add", "-A"]);
     assert_eq!(rules(&json(d.path(), &["git", ".", "--staged"])).len(), 2);
     commit_all(d.path(), "c");
     assert_eq!(rules(&json(d.path(), &["git", "."])).len(), 2);
     // Above the threshold the parallel `diff-tree` workers are used instead.
     for i in 0..70 {
-        git(d.path(), &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")]);
+        git(
+            d.path(),
+            &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")],
+        );
     }
     assert_eq!(rules(&json(d.path(), &["git", "."])).len(), 2);
 }
@@ -332,7 +390,10 @@ fn diff_relative_config_does_not_narrow_a_subdirectory_scan() {
     git(d.path(), &["config", "diff.relative", "true"]);
     git(d.path(), &["add", "-A"]);
     let sub = d.path().join("sub");
-    assert_eq!(rules(&json(&sub, &["git", ".", "--staged"])), ["github-pat"]);
+    assert_eq!(
+        rules(&json(&sub, &["git", ".", "--staged"])),
+        ["github-pat"]
+    );
     commit_all(d.path(), "c");
     assert_eq!(rules(&json(&sub, &["git", "."])), ["github-pat"]);
 }
@@ -359,7 +420,10 @@ fn rev_that_is_also_a_file_name_is_not_ambiguous() {
     write(d.path(), "main", "x\n");
     write(d.path(), "a.env", &format!("GH={}\n", ghp()));
     commit_all(d.path(), "c");
-    assert_eq!(rules(&json(d.path(), &["git", ".", "--rev", "main"])), ["github-pat"]);
+    assert_eq!(
+        rules(&json(d.path(), &["git", ".", "--rev", "main"])),
+        ["github-pat"]
+    );
 }
 
 #[test]
@@ -369,7 +433,9 @@ fn a_repository_without_commits_is_clean_not_an_error() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stderr(&o).contains("no commits yet"), "{}", stderr(&o));
     // A bad --rev is still an error.
-    assert!(!kh(d.path(), &["git", ".", "--rev", "nope"]).status.success());
+    assert!(!kh(d.path(), &["git", ".", "--rev", "nope"])
+        .status
+        .success());
 }
 
 // --------------------------------------------------------------------------
@@ -403,7 +469,10 @@ fn hook_works_when_keyhound_is_not_on_path() {
     assert_eq!(blocked.status.code(), Some(1));
     // The developer is told how to get unstuck.
     let err = stderr(&blocked);
-    assert!(err.contains("git . --staged -i") && err.contains("keyhound:ignore"), "{err}");
+    assert!(
+        err.contains("git . --staged -i") && err.contains("keyhound:ignore"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -428,10 +497,26 @@ fn writing_a_report_to_a_file_says_so() {
 
 fn everything_dir() -> TempDir {
     let d = TempDir::new().unwrap();
-    write(d.path(), "a.env", &format!("GH={} # bob@acme-corp.com\n", ghp()));
-    write(d.path(), "c.txt", "card=4532-0151-1283-0366 ssn=412-89-3421\n");
-    write(d.path(), "seed.txt", "legal winner thank year wave sausage worth useful legal winner thank yellow\n");
-    write(d.path(), "pw.csv", "name,url,username,password\nbank,https://b.test,jane@acme-corp.com,hunter2pass\n");
+    write(
+        d.path(),
+        "a.env",
+        &format!("GH={} # bob@acme-corp.com\n", ghp()),
+    );
+    write(
+        d.path(),
+        "c.txt",
+        "card=4532-0151-1283-0366 ssn=412-89-3421\n",
+    );
+    write(
+        d.path(),
+        "seed.txt",
+        "legal winner thank year wave sausage worth useful legal winner thank yellow\n",
+    );
+    write(
+        d.path(),
+        "pw.csv",
+        "name,url,username,password\nbank,https://b.test,jane@acme-corp.com,hunter2pass\n",
+    );
     d
 }
 
@@ -455,7 +540,10 @@ fn values_are_shown_in_plaintext_by_default() {
     let d = everything_dir();
     for fmt in ["pretty", "json", "ndjson"] {
         for extra in [&[][..], &["--no-redact"]] {
-            let out = stdout(&kh(d.path(), &[&["scan", ".", "--pii", "-f", fmt], extra].concat()));
+            let out = stdout(&kh(
+                d.path(),
+                &[&["scan", ".", "--pii", "-f", fmt], extra].concat(),
+            ));
             for v in everything_values() {
                 assert!(out.contains(&v), "{fmt} {extra:?}: {v} not shown in {out}");
             }
@@ -467,8 +555,14 @@ fn values_are_shown_in_plaintext_by_default() {
 fn redact_hides_every_value() {
     let d = everything_dir();
     for fmt in ["pretty", "json", "ndjson", "sarif"] {
-        let out = stdout(&kh(d.path(), &["scan", ".", "--pii", "--redact", "-f", fmt]));
-        assert!(out.contains("github-pat") && out.contains("us-ssn"), "{fmt}: {out}");
+        let out = stdout(&kh(
+            d.path(),
+            &["scan", ".", "--pii", "--redact", "-f", fmt],
+        ));
+        assert!(
+            out.contains("github-pat") && out.contains("us-ssn"),
+            "{fmt}: {out}"
+        );
         for v in everything_values() {
             assert!(!out.contains(&v), "{fmt}: {v} shown in {out}");
         }
@@ -479,7 +573,10 @@ fn redact_hides_every_value() {
 fn sarif_is_made_for_upload_and_never_carries_plaintext() {
     let d = everything_dir();
     let out = stdout(&kh(d.path(), &["scan", ".", "--pii", "-f", "sarif"]));
-    assert!(out.contains("github-pat") && out.contains("us-ssn"), "{out}");
+    assert!(
+        out.contains("github-pat") && out.contains("us-ssn"),
+        "{out}"
+    );
     for v in everything_values() {
         assert!(!out.contains(&v), "{v} in {out}");
     }
@@ -491,7 +588,10 @@ fn plaintext_report_files_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let d = everything_dir();
     kh(d.path(), &["scan", ".", "-f", "json", "-o", "r.json"]);
-    let mode = fs::metadata(d.path().join("r.json")).unwrap().permissions().mode();
+    let mode = fs::metadata(d.path().join("r.json"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
 
@@ -511,7 +611,11 @@ fn contradictory_flags_are_rejected_instead_of_ignored() {
     ] {
         let o = kh(d.path(), args);
         assert_eq!(o.status.code(), Some(2), "{args:?}");
-        assert!(stderr(&o).contains("cannot be used with"), "{args:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("cannot be used with"),
+            "{args:?}: {}",
+            stderr(&o)
+        );
     }
 }
 
@@ -523,7 +627,8 @@ fn locked_archive_entries_are_reported_as_not_scanned() {
     let mut buf = Vec::new();
     {
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
-        z.start_file("prod.env", SimpleFileOptions::default()).unwrap();
+        z.start_file("prod.env", SimpleFileOptions::default())
+            .unwrap();
         z.write_all(format!("GH={}\n", ghp()).as_bytes()).unwrap();
         z.finish().unwrap();
     }
@@ -544,7 +649,11 @@ fn machine_formats_warn_about_unscanned_content_on_stderr() {
     write(d.path(), "dump.sql", &big_text(""));
     for fmt in ["json", "ndjson", "sarif"] {
         let o = kh(d.path(), &["scan", ".", "-f", fmt]);
-        assert!(stderr(&o).contains("1 file not scanned"), "{fmt}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("1 file not scanned"),
+            "{fmt}: {}",
+            stderr(&o)
+        );
     }
 }
 
@@ -553,15 +662,23 @@ fn path_allowlist_prefix_is_not_applied_to_names_inside_archives() {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     let d = repo();
-    write(d.path(), "keyhound.toml", "[allowlist]\npaths = ['^dist/package/']\n");
+    write(
+        d.path(),
+        "keyhound.toml",
+        "[allowlist]\npaths = ['^dist/package/']\n",
+    );
     fs::create_dir_all(d.path().join("dist")).unwrap();
     let f = fs::File::create(d.path().join("dist/x.zip")).unwrap();
     let mut z = zip::ZipWriter::new(f);
-    z.start_file("package/prod.env", SimpleFileOptions::default()).unwrap();
+    z.start_file("package/prod.env", SimpleFileOptions::default())
+        .unwrap();
     z.write_all(format!("GH={}\n", ghp()).as_bytes()).unwrap();
     z.finish().unwrap();
     assert_eq!(rules(&json(d.path(), &["scan", ".", "-a"])), ["github-pat"]);
-    assert_eq!(rules(&json(d.path(), &["scan", "dist", "-a"])), ["github-pat"]);
+    assert_eq!(
+        rules(&json(d.path(), &["scan", "dist", "-a"])),
+        ["github-pat"]
+    );
 }
 
 // --------------------------------------------------------------------------
@@ -573,29 +690,53 @@ fn a_clean_verdict_says_what_was_suppressed() {
     // A repository can hide findings with its own config or markers; that must show.
     let d = TempDir::new().unwrap();
     write(d.path(), "a.env", &format!("GH={}\n", ghp()));
-    write(d.path(), "keyhound.toml", "[allowlist]\npaths = ['a\\.env$']\n");
+    write(
+        d.path(),
+        "keyhound.toml",
+        "[allowlist]\npaths = ['a\\.env$']\n",
+    );
     let out = stdout(&kh(d.path(), &["scan", "."]));
-    assert!(out.contains("clean") && out.contains("1 allowlisted"), "{out}");
+    assert!(
+        out.contains("clean") && out.contains("1 allowlisted"),
+        "{out}"
+    );
 
-    write(d.path(), "keyhound.toml", "[allowlist]\nsecrets = ['^ghp_']\n");
+    write(
+        d.path(),
+        "keyhound.toml",
+        "[allowlist]\nsecrets = ['^ghp_']\n",
+    );
     let out = stdout(&kh(d.path(), &["scan", "."]));
     assert!(out.contains("1 allowlisted"), "{out}");
 
     fs::remove_file(d.path().join("keyhound.toml")).unwrap();
-    write(d.path(), "a.env", &format!("GH={0} # keyhound:ignore\nG2={0}\n", ghp()));
+    write(
+        d.path(),
+        "a.env",
+        &format!("GH={0} # keyhound:ignore\nG2={0}\n", ghp()),
+    );
     let v = json(d.path(), &["scan", "."]);
     assert_eq!(rules(&v).len(), 1);
     assert_eq!(v["stats"]["suppressed_count"], 1, "{v}");
-    write(d.path(), "a.env", &format!("GH={} # keyhound:ignore\n", ghp()));
+    write(
+        d.path(),
+        "a.env",
+        &format!("GH={} # keyhound:ignore\n", ghp()),
+    );
     let out = stdout(&kh(d.path(), &["scan", "."]));
-    assert!(out.contains("clean") && out.contains("1 suppressed inline"), "{out}");
+    assert!(
+        out.contains("clean") && out.contains("1 suppressed inline"),
+        "{out}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn closed_output_streams_never_change_the_verdict() {
     let d = TempDir::new().unwrap();
-    let many: String = (0..3000).map(|i| format!("k{i}={} t={}\n", "AKIA9X7K2M4P8Q1R3T5V", ghp())).collect();
+    let many: String = (0..3000)
+        .map(|i| format!("k{i}={} t={}\n", "AKIA9X7K2M4P8Q1R3T5V", ghp()))
+        .collect();
     write(d.path(), "f", &many);
     let bin = env!("CARGO_BIN_EXE_keyhound");
     for (what, script) in [
@@ -611,7 +752,11 @@ fn closed_output_streams_never_change_the_verdict() {
     }
     // Without a gate a closed pipe is simply the end of the output.
     let o = Command::new("bash")
-        .args(["-c", "\"$0\" scan . -f json | head -1 >/dev/null; exit ${PIPESTATUS[0]}", bin])
+        .args([
+            "-c",
+            "\"$0\" scan . -f json | head -1 >/dev/null; exit ${PIPESTATUS[0]}",
+            bin,
+        ])
         .current_dir(d.path())
         .output()
         .unwrap();
@@ -622,20 +767,47 @@ fn closed_output_streams_never_change_the_verdict() {
 fn writing_a_report_over_the_active_baseline_is_refused() {
     let d = TempDir::new().unwrap();
     write(d.path(), "a", &format!("GH={}\n", ghp()));
-    assert!(kh(d.path(), &["scan", ".", "--save-baseline"]).status.success());
+    assert!(kh(d.path(), &["scan", ".", "--save-baseline"])
+        .status
+        .success());
     let before = fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap();
     write(d.path(), "b", &format!("GH={}\n", ghp2()));
     for args in [
         &["scan", ".", "-f", "json", "-o", "keyhound-baseline.json"][..],
-        &["scan", ".", "-f", "json", "-o", "./keyhound-baseline.json", "-b", "keyhound-baseline.json"],
+        &[
+            "scan",
+            ".",
+            "-f",
+            "json",
+            "-o",
+            "./keyhound-baseline.json",
+            "-b",
+            "keyhound-baseline.json",
+        ],
     ] {
         let o = kh(d.path(), args);
         assert_eq!(o.status.code(), Some(2), "{args:?}");
         assert!(stderr(&o).contains("--save-baseline"), "{}", stderr(&o));
     }
-    assert_eq!(fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(),
+        before
+    );
     // Replacing it on purpose, from a full scan, still works.
-    assert!(kh(d.path(), &["scan", ".", "--no-baseline", "-f", "json", "-o", "keyhound-baseline.json"]).status.success());
+    assert!(kh(
+        d.path(),
+        &[
+            "scan",
+            ".",
+            "--no-baseline",
+            "-f",
+            "json",
+            "-o",
+            "keyhound-baseline.json"
+        ]
+    )
+    .status
+    .success());
 }
 
 #[test]
@@ -643,10 +815,15 @@ fn keyhounds_own_plaintext_report_is_not_scanned_as_source() {
     let d = repo();
     write(d.path(), "a", &format!("GH={}\n", ghp()));
     for (name, fmt) in [("report.json", "json"), ("report.ndjson", "ndjson")] {
-        assert!(kh(d.path(), &["scan", ".", "-f", fmt, "-o", name]).status.success());
+        assert!(kh(d.path(), &["scan", ".", "-f", fmt, "-o", name])
+            .status
+            .success());
         let v = json(d.path(), &["scan", "."]);
         assert_eq!(rules(&v).len(), 1, "{fmt}: {v}");
-        assert_eq!(v["stats"]["unscanned"][0]["path"], name, "it is named, not silently skipped");
+        assert_eq!(
+            v["stats"]["unscanned"][0]["path"], name,
+            "it is named, not silently skipped"
+        );
         // Asked for by name, or about to be committed, it is scanned like anything else.
         assert!(!rules(&json(d.path(), &["scan", name])).is_empty());
         git(d.path(), &["add", name]);
@@ -655,7 +832,12 @@ fn keyhounds_own_plaintext_report_is_not_scanned_as_source() {
         fs::remove_file(d.path().join(name)).unwrap();
     }
     // A redacted report holds nothing to find.
-    assert!(kh(d.path(), &["scan", ".", "--redact", "-f", "json", "-o", "r.json"]).status.success());
+    assert!(kh(
+        d.path(),
+        &["scan", ".", "--redact", "-f", "json", "-o", "r.json"]
+    )
+    .status
+    .success());
     let v = json(d.path(), &["scan", "."]);
     assert_eq!(rules(&v).len(), 1);
     assert!(v["stats"]["unscanned"].is_null(), "{v}");
@@ -667,14 +849,30 @@ fn errors_and_warnings_cannot_carry_terminal_escapes() {
     write(d.path(), "keyhound.toml", "bad = \u{1b}]0;pwned\u{7}[[[\n");
     let o = kh(d.path(), &["scan", "."]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(!stderr(&o).chars().any(|c| c.is_control() && c != '\n'), "{:?}", stderr(&o));
-    assert!(stderr(&o).lines().count() > 2, "still readable: {}", stderr(&o));
+    assert!(
+        !stderr(&o).chars().any(|c| c.is_control() && c != '\n'),
+        "{:?}",
+        stderr(&o)
+    );
+    assert!(
+        stderr(&o).lines().count() > 2,
+        "still readable: {}",
+        stderr(&o)
+    );
 
     write(d.path(), "keyhound.toml", "\"x\\u001b[31m\" = 1\n[[rules]]\nid='a'\ndescription=\"d\\u001b[31m\"\nseverity='low'\npattern='zzz'\n");
     let o = kh(d.path(), &["scan", "."]);
-    assert!(!stderr(&o).chars().any(|c| c.is_control() && c != '\n'), "{:?}", stderr(&o));
+    assert!(
+        !stderr(&o).chars().any(|c| c.is_control() && c != '\n'),
+        "{:?}",
+        stderr(&o)
+    );
     let o = kh(d.path(), &["rules"]);
-    assert!(!stdout(&o).chars().any(|c| c.is_control() && c != '\n'), "{:?}", stdout(&o));
+    assert!(
+        !stdout(&o).chars().any(|c| c.is_control() && c != '\n'),
+        "{:?}",
+        stdout(&o)
+    );
 }
 
 #[cfg(unix)]
@@ -694,7 +892,9 @@ fn a_hook_with_local_changes_is_left_alone() {
     }
     let status = stdout(&kh(d.path(), &["hook", "status"]));
     assert!(status.contains("modified"), "{status}");
-    assert!(kh(d.path(), &["hook", "uninstall", "--force"]).status.success());
+    assert!(kh(d.path(), &["hook", "uninstall", "--force"])
+        .status
+        .success());
     // An untouched hook, including the one older versions wrote, is managed as before.
     for body in [None, Some("#!/bin/sh\n# keyhound-managed pre-commit hook\nexec keyhound git . --staged --pii --fail-on-findings\n")] {
         match body {
@@ -716,7 +916,13 @@ fn sizes_accept_units() {
         assert_eq!(rules(&v), ["github-pat"], "{size}");
     }
     for size in ["", "M", "-1", "10X", "1.5.2M"] {
-        assert_eq!(kh(d.path(), &["scan", ".", &format!("--max-file-size={size}")]).status.code(), Some(2), "{size}");
+        assert_eq!(
+            kh(d.path(), &["scan", ".", &format!("--max-file-size={size}")])
+                .status
+                .code(),
+            Some(2),
+            "{size}"
+        );
     }
 }
 
@@ -725,7 +931,11 @@ fn sizes_accept_units() {
 fn a_target_that_is_no_regular_file_says_so() {
     let d = TempDir::new().unwrap();
     let fifo = d.path().join("pipe");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
     let o = kh(d.path(), &["scan", "pipe"]);
     assert_eq!(o.status.code(), Some(2));
     assert!(stderr(&o).contains("not a regular file"), "{}", stderr(&o));
@@ -741,7 +951,11 @@ fn secrets_in_commit_messages_are_found() {
     let d = repo();
     write(d.path(), "f", "x\n");
     git(d.path(), &["add", "-A"]);
-    let msg = format!("subject line\n\nbody with {}\ndiff --git a/x b/x\n+++ b/evil\n@@ -1 +1 @@\n+{}\n", ghp(), ghp2());
+    let msg = format!(
+        "subject line\n\nbody with {}\ndiff --git a/x b/x\n+++ b/evil\n@@ -1 +1 @@\n+{}\n",
+        ghp(),
+        ghp2()
+    );
     git(d.path(), &["commit", "-q", "-m", &msg]);
     let check = |n: usize| {
         let v = json(d.path(), &["git", "."]);
@@ -750,11 +964,17 @@ fn secrets_in_commit_messages_are_found() {
         assert_eq!(f["path"], "(commit message)", "{v}");
         assert_eq!(f["line"], 3, "{v}");
         assert_eq!(v["stats"]["commits_scanned"], n);
-        assert_eq!(v["stats"]["files_scanned"], 1, "a message is not a file: {v}");
+        assert_eq!(
+            v["stats"]["files_scanned"], 1,
+            "a message is not a file: {v}"
+        );
     };
     check(1);
     for i in 0..70 {
-        git(d.path(), &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")]);
+        git(
+            d.path(),
+            &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")],
+        );
     }
     check(71); // parallel workers
 }
@@ -766,7 +986,12 @@ fn commit_trailers_are_not_pii_findings() {
     git(d.path(), &["add", "-A"]);
     git(d.path(), &["commit", "-q", "-m", "s\n\nmail bob@corp-mail.com\n\nSigned-off-by: Al Ice <al.ice@corp-mail.com>\nCo-authored-by: Z <z.z@corp-mail.com>"]);
     let v = json(d.path(), &["git", ".", "--pii"]);
-    let found: Vec<_> = v["findings"].as_array().unwrap().iter().map(|f| f["secret"].as_str().unwrap()).collect();
+    let found: Vec<_> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["secret"].as_str().unwrap())
+        .collect();
     assert_eq!(found, ["bob@corp-mail.com"]);
 }
 
@@ -775,14 +1000,20 @@ fn redacted_output_hides_secrets_in_commit_subjects() {
     let d = repo();
     write(d.path(), "f", &format!("k={}\n", ghp2()));
     git(d.path(), &["add", "-A"]);
-    git(d.path(), &["commit", "-q", "-m", &format!("add {} and more", ghp())]);
+    git(
+        d.path(),
+        &["commit", "-q", "-m", &format!("add {} and more", ghp())],
+    );
     for args in [
         &["git", ".", "--redact"][..],
         &["git", ".", "--redact", "-f", "json"],
         &["git", ".", "-f", "sarif"],
     ] {
         let out = stdout(&kh(d.path(), args));
-        assert!(out.contains("github-pat") && out.contains("and more"), "{args:?}: {out}");
+        assert!(
+            out.contains("github-pat") && out.contains("and more"),
+            "{args:?}: {out}"
+        );
         assert!(!out.contains(&ghp()), "{args:?}: {out}");
     }
     assert!(stdout(&kh(d.path(), &["git", "."])).contains(&ghp()));
@@ -793,7 +1024,11 @@ fn utf16_files_are_scanned_in_git_too() {
     let d = repo();
     let utf16: Vec<u8> = [0xFF, 0xFE]
         .into_iter()
-        .chain(format!("x\r\n$env:GH = \"{}\"\r\n", ghp()).encode_utf16().flat_map(u16::to_le_bytes))
+        .chain(
+            format!("x\r\n$env:GH = \"{}\"\r\n", ghp())
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
         .collect();
     fs::write(d.path().join("with space and more.ps1"), &utf16).unwrap();
     fs::write(d.path().join("blob.bin"), [0u8, 1, 2, 3].repeat(64)).unwrap();
@@ -812,7 +1047,10 @@ fn utf16_files_are_scanned_in_git_too() {
     };
     check();
     for i in 0..70 {
-        git(d.path(), &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")]);
+        git(
+            d.path(),
+            &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")],
+        );
     }
     check();
 }
@@ -821,7 +1059,10 @@ fn utf16_files_are_scanned_in_git_too() {
 fn git_flush_in_the_environment_cannot_hang_a_scan() {
     let d = repo();
     for i in 0..70 {
-        git(d.path(), &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")]);
+        git(
+            d.path(),
+            &["commit", "-q", "--allow-empty", "-m", &format!("e{i}")],
+        );
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_keyhound"))
         .args(["git", ".", "-f", "json"])
@@ -862,7 +1103,11 @@ fn a_secret_spanning_lines_is_found_wherever_the_diff_is_split() {
         write(d.path(), "big", &body);
         git(d.path(), &["add", "-A"]);
         let v = json(d.path(), &["git", ".", "--staged"]);
-        assert_eq!(rules(&v), ["crypto-seed-phrase"], "split {before} bytes in: {v}");
+        assert_eq!(
+            rules(&v),
+            ["crypto-seed-phrase"],
+            "split {before} bytes in: {v}"
+        );
         assert_eq!(v["findings"][0]["line"], body[..target].lines().count() + 1);
     }
 }
@@ -874,12 +1119,19 @@ fn a_secret_spanning_lines_is_found_wherever_the_diff_is_split() {
 #[test]
 fn broken_archives_are_never_reported_clean() {
     let d = TempDir::new().unwrap();
-    let junk: Vec<u8> = (0..4000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    let junk: Vec<u8> = (0..4000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
     for name in ["a.tar.gz", "b.tar", "c.zip"] {
         fs::write(d.path().join(name), &junk).unwrap();
     }
     let v = json(d.path(), &["scan", ".", "-a"]);
-    let mut paths: Vec<_> = v["stats"]["unscanned"].as_array().unwrap().iter().map(|u| u["path"].as_str().unwrap()).collect();
+    let mut paths: Vec<_> = v["stats"]["unscanned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["path"].as_str().unwrap())
+        .collect();
     paths.sort();
     assert_eq!(paths, ["a.tar.gz", "b.tar", "c.zip"], "{v}");
     assert_eq!(v["stats"]["archives_scanned"], 0, "{v}");
@@ -899,7 +1151,9 @@ fn a_truncated_archive_says_the_rest_was_not_read() {
         tar.append_data(&mut h, name, data).unwrap();
     };
     add("first.env", format!("GH={}\n", ghp()).as_bytes());
-    let noise: String = (0..20_000u64).map(|i| format!("{:x}\n", i.wrapping_mul(0x9E3779B97F4A7C15))).collect();
+    let noise: String = (0..20_000u64)
+        .map(|i| format!("{:x}\n", i.wrapping_mul(0x9E3779B97F4A7C15)))
+        .collect();
     add("noise.txt", noise.as_bytes());
     add("last.env", format!("GH={}\n", ghp2()).as_bytes());
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
@@ -910,7 +1164,8 @@ fn a_truncated_archive_says_the_rest_was_not_read() {
     assert_eq!(rules(&v), ["github-pat"], "what could be read was: {v}");
     let un = v["stats"]["unscanned"].as_array().unwrap();
     assert!(
-        un.iter().any(|u| u["path"] == "cut.tgz" && u["reason"].as_str().unwrap().contains("truncated")),
+        un.iter()
+            .any(|u| u["path"] == "cut.tgz" && u["reason"].as_str().unwrap().contains("truncated")),
         "{v}"
     );
 }
@@ -918,15 +1173,27 @@ fn a_truncated_archive_says_the_rest_was_not_read() {
 #[test]
 fn a_value_visible_in_the_raw_mail_is_reported_once() {
     let d = TempDir::new().unwrap();
-    let mail = |body: &str| format!(
+    let mail = |body: &str| {
+        format!(
         "From: a@b.io\nSubject: one\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary*0=\"B\"; boundary*1=\"C\"\n\n--BC\nContent-Type: text/plain\nContent-Disposition: attachment; filename=\"prod.env\"\nContent-Transfer-Encoding: quoted-printable\n\n{body}\n--BC--\n"
-    );
+    )
+    };
     write(d.path(), "a.eml", &mail(&format!("token {}", ghp())));
     let v = json(d.path(), &["scan", "."]);
     assert_eq!(rules(&v), ["github-pat"], "{v}");
-    assert_eq!((v["findings"][0]["path"].as_str(), v["findings"][0]["line"].as_u64()), (Some("a.eml"), Some(11)));
+    assert_eq!(
+        (
+            v["findings"][0]["path"].as_str(),
+            v["findings"][0]["line"].as_u64()
+        ),
+        (Some("a.eml"), Some(11))
+    );
     // Only decoding reveals it: reported from the decoded part.
-    write(d.path(), "a.eml", &mail(&format!("k=3D{}=\n{}", &ghp()[..20], &ghp()[20..])));
+    write(
+        d.path(),
+        "a.eml",
+        &mail(&format!("k=3D{}=\n{}", &ghp()[..20], &ghp()[20..])),
+    );
     let v = json(d.path(), &["scan", "."]);
     assert_eq!(rules(&v), ["github-pat"], "{v}");
     assert_eq!(v["findings"][0]["path"], "a.eml::prod.env");
@@ -936,13 +1203,27 @@ fn a_value_visible_in_the_raw_mail_is_reported_once() {
 fn mail_that_could_not_be_read_completely_says_so() {
     let d = TempDir::new().unwrap();
     // Nested deeper than anything legitimate.
-    let mut body = format!("Content-Type: text/plain\nContent-Transfer-Encoding: base64\n\n{}\n", "R0g9Z2hw");
+    let mut body = format!(
+        "Content-Type: text/plain\nContent-Transfer-Encoding: base64\n\n{}\n",
+        "R0g9Z2hw"
+    );
     for i in 0..20 {
-        body = format!("Content-Type: multipart/mixed; boundary=\"b{i}\"\n\n--b{i}\n{body}\n--b{i}--\n");
+        body = format!(
+            "Content-Type: multipart/mixed; boundary=\"b{i}\"\n\n--b{i}\n{body}\n--b{i}--\n"
+        );
     }
-    write(d.path(), "deep.eml", &format!("From: a@b.io\nSubject: x\n{body}"));
+    write(
+        d.path(),
+        "deep.eml",
+        &format!("From: a@b.io\nSubject: x\n{body}"),
+    );
     let v = json(d.path(), &["scan", "."]);
-    assert!(v["stats"]["unscanned"][0]["reason"].as_str().is_some_and(|r| r.contains("nested")), "{v}");
+    assert!(
+        v["stats"]["unscanned"][0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("nested")),
+        "{v}"
+    );
 }
 
 #[cfg(unix)]
@@ -955,12 +1236,21 @@ fn a_mailbox_without_line_breaks_does_not_exhaust_memory() {
     f.set_len(6 * 1024 * 1024 * 1024).unwrap(); // sparse: 6 GB of NULs, no newline
     drop(f);
     let o = Command::new("bash")
-        .args(["-c", "ulimit -v 4000000 2>/dev/null; \"$0\" scan . -f json --max-archive-size 8M", env!("CARGO_BIN_EXE_keyhound")])
+        .args([
+            "-c",
+            "ulimit -v 4000000 2>/dev/null; \"$0\" scan . -f json --max-archive-size 8M",
+            env!("CARGO_BIN_EXE_keyhound"),
+        ])
         .current_dir(d.path())
         .output()
         .unwrap();
-    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e} {}", stderr(&o)));
-    assert_eq!(v["stats"]["unscanned"].as_array().map(Vec::len), Some(1), "{v}");
+    let v: Value =
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e} {}", stderr(&o)));
+    assert_eq!(
+        v["stats"]["unscanned"].as_array().map(Vec::len),
+        Some(1),
+        "{v}"
+    );
 }
 
 // --------------------------------------------------------------------------
@@ -975,23 +1265,47 @@ fn committed_files_are_scanned_even_when_gitignored() {
     write(d.path(), "sub/app.local", &format!("GH={}\n", ghp()));
     write(d.path(), "secret/k é.txt", &format!("GH={}\n", ghp2()));
     write(d.path(), "untracked.local", "K=AKIA9X7K2M4P8Q1R3T5V\n");
-    git(d.path(), &["add", "-f", "sub/app.local", "secret/k é.txt", ".gitignore"]);
+    git(
+        d.path(),
+        &["add", "-f", "sub/app.local", "secret/k é.txt", ".gitignore"],
+    );
     let paths = |cwd: &Path, args: &[&str]| -> Vec<String> {
         let v = json(cwd, args);
-        let mut p: Vec<_> = v["findings"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect();
+        let mut p: Vec<_> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap().to_string())
+            .collect();
         p.sort();
         p
     };
-    assert_eq!(paths(d.path(), &["scan", "."]), ["secret/k é.txt", "sub/app.local"]);
+    assert_eq!(
+        paths(d.path(), &["scan", "."]),
+        ["secret/k é.txt", "sub/app.local"]
+    );
     assert_eq!(paths(d.path(), &["scan", "sub"]), ["app.local"]);
-    assert_eq!(paths(&d.path().join("sub"), &["scan", ".."]), ["secret/k é.txt", "sub/app.local"]);
+    assert_eq!(
+        paths(&d.path().join("sub"), &["scan", ".."]),
+        ["secret/k é.txt", "sub/app.local"]
+    );
     // Not twice, and nothing else changes.
-    assert_eq!(paths(d.path(), &["scan", ".", "--include-ignored"]).len(), 3);
-    write(d.path(), "keyhound.toml", "[allowlist]\npaths = ['^secret/']\n");
+    assert_eq!(
+        paths(d.path(), &["scan", ".", "--include-ignored"]).len(),
+        3
+    );
+    write(
+        d.path(),
+        "keyhound.toml",
+        "[allowlist]\npaths = ['^secret/']\n",
+    );
     assert_eq!(paths(d.path(), &["scan", "."]), ["sub/app.local"]);
     let v = json(d.path(), &["scan", ".", "--save-baseline"]);
     drop(v);
-    assert!(paths(d.path(), &["scan", "."]).is_empty(), "baseline applies as usual");
+    assert!(
+        paths(d.path(), &["scan", "."]).is_empty(),
+        "baseline applies as usual"
+    );
 }
 
 #[test]
@@ -1004,10 +1318,20 @@ fn an_ignored_env_file_is_pointed_out() {
     let o = kh(d.path(), &["scan", "."]);
     let out = stdout(&o);
     assert!(out.contains("clean"), "{out}");
-    assert!(out.contains(".env, .env.local") && out.contains("--include-ignored"), "{out}");
+    assert!(
+        out.contains(".env, .env.local") && out.contains("--include-ignored"),
+        "{out}"
+    );
     assert!(!out.contains(".env.example"), "{out}");
-    for args in [&["scan", ".", "--include-ignored"][..], &["scan", ".env"], &["scan", ".", "--skip-hidden"]] {
-        assert!(!stdout(&kh(d.path(), args)).contains("--include-ignored"), "{args:?}");
+    for args in [
+        &["scan", ".", "--include-ignored"][..],
+        &["scan", ".env"],
+        &["scan", ".", "--skip-hidden"],
+    ] {
+        assert!(
+            !stdout(&kh(d.path(), args)).contains("--include-ignored"),
+            "{args:?}"
+        );
     }
     // Machine-readable output is untouched.
     let o = kh(d.path(), &["scan", ".", "-f", "json"]);
@@ -1029,13 +1353,21 @@ fn small_sizes_are_not_shown_as_zero_megabytes() {
 fn files_with_a_byte_order_mark_are_read() {
     let d = TempDir::new().unwrap();
     write(d.path(), "a.env", &format!("GH={}\n", ghp()));
-    assert!(kh(d.path(), &["scan", ".", "--save-baseline"]).status.success());
+    assert!(kh(d.path(), &["scan", ".", "--save-baseline"])
+        .status
+        .success());
     let bl = d.path().join("keyhound-baseline.json");
     let raw = fs::read_to_string(&bl).unwrap();
     fs::write(&bl, format!("\u{feff}{raw}")).unwrap();
     assert!(rules(&json(d.path(), &["scan", "."])).is_empty());
-    assert!(kh(d.path(), &["scan", ".", "--save-baseline"]).status.success());
-    write(d.path(), "keyhound.toml", "\u{feff}[allowlist]\npaths = ['x']\n");
+    assert!(kh(d.path(), &["scan", ".", "--save-baseline"])
+        .status
+        .success());
+    write(
+        d.path(),
+        "keyhound.toml",
+        "\u{feff}[allowlist]\npaths = ['x']\n",
+    );
     assert!(kh(d.path(), &["scan", "."]).status.success());
 }
 
@@ -1052,7 +1384,11 @@ fn config_errors_name_the_file() {
         write(d.path(), "keyhound.toml", body);
         let o = kh(d.path(), &["scan", "."]);
         assert_eq!(o.status.code(), Some(2), "{body}");
-        assert!(stderr(&o).contains("keyhound.toml"), "{body}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("keyhound.toml"),
+            "{body}: {}",
+            stderr(&o)
+        );
     }
 }
 
@@ -1083,23 +1419,40 @@ fn grep_format_keyword_hunt_loose_passwords_and_quiet_mode() {
     let v = json(d.path(), &["scan", "www", "--loose-passwords"]);
     let r = rules(&v);
     assert!(r.contains(&"php-define-credential".to_string()), "{r:?}");
-    assert!(r.contains(&"loose-password-assignment".to_string()), "{r:?}");
+    assert!(
+        r.contains(&"loose-password-assignment".to_string()),
+        "{r:?}"
+    );
 
     // -k / --keyword performs case-insensitive grep-style hunting
-    let o = kh(d.path(), &["scan", "www", "-k", "password", "-f", "grep", "-q"]);
+    let o = kh(
+        d.path(),
+        &["scan", "www", "-k", "password", "-f", "grep", "-q"],
+    );
     assert!(o.status.success());
     let out = stdout(&o);
     assert!(out.contains("wp-config.php:2:"), "{out}");
     assert!(out.contains("app.ini:1:"), "{out}");
-    assert!(stderr(&o).is_empty(), "quiet mode should suppress stderr: {}", stderr(&o));
+    assert!(
+        stderr(&o).is_empty(),
+        "quiet mode should suppress stderr: {}",
+        stderr(&o)
+    );
 }
 
 #[test]
 fn grep_format_prints_each_matching_line_once() {
     let d = TempDir::new().unwrap();
-    write(d.path(), "app.env", "DB_PASSWORD=\"MyPassword!2024xyz#Q7\"\n");
+    write(
+        d.path(),
+        "app.env",
+        "DB_PASSWORD=\"MyPassword!2024xyz#Q7\"\n",
+    );
     // Two keyword hits and a secret on one line are still one line of grep output.
-    let o = kh(d.path(), &["scan", ".", "-k", "password", "-f", "grep", "-q"]);
+    let o = kh(
+        d.path(),
+        &["scan", ".", "-k", "password", "-f", "grep", "-q"],
+    );
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(stdout(&o).lines().count(), 1, "{}", stdout(&o));
 }
@@ -1152,14 +1505,19 @@ fn cli_tracked_but_ignored_reincluded_by_dot_ignore_counted_once() {
     assert_eq!(v["findings"].as_array().unwrap().len(), 1, "{v}");
     // `.gitignore`, `.ignore`, and `secret.env` — `secret.env` must not be counted twice.
     assert_eq!(v["stats"]["files_scanned"], 3, "{v}");
-    let expected_bytes = ("secret.env\n".len() + "!secret.env\n".len() + format!("GH={}\n", ghp()).len()) as u64;
+    let expected_bytes =
+        ("secret.env\n".len() + "!secret.env\n".len() + format!("GH={}\n", ghp()).len()) as u64;
     assert_eq!(v["stats"]["bytes_scanned"], expected_bytes, "{v}");
 }
 
 #[test]
 fn cli_git_files_scanned_excludes_binary_and_lock_and_sniffs_oversized_utf16() {
     let d = repo();
-    fs::write(d.path().join("logo.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+    fs::write(
+        d.path().join("logo.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+    )
+    .unwrap();
     write(d.path(), "Cargo.lock", "# lockfile\nversion = 3\n");
     write(d.path(), "app.env", &format!("GH={}\n", ghp()));
     commit_all(d.path(), "files");
@@ -1212,11 +1570,22 @@ fn cli_save_baseline_and_output_collision_fails_without_clobbering() {
         ],
     );
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
-    assert_eq!(fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(), orig);
+    assert_eq!(
+        fs::read_to_string(d.path().join("keyhound-baseline.json")).unwrap(),
+        orig
+    );
 
     let o2 = kh(
         d.path(),
-        &["scan", ".", "--no-baseline", "-f", "json", "-o", "keyhound-baseline.json"],
+        &[
+            "scan",
+            ".",
+            "--no-baseline",
+            "-f",
+            "json",
+            "-o",
+            "keyhound-baseline.json",
+        ],
     );
     assert!(o2.status.success(), "{}", stderr(&o2));
 }
@@ -1241,7 +1610,11 @@ fn cli_multi_target_external_paths_and_tui_git_multi_path() {
 
     let v = json(
         &sub,
-        &["scan", ext1.path().to_str().unwrap(), ext2.path().to_str().unwrap()],
+        &[
+            "scan",
+            ext1.path().to_str().unwrap(),
+            ext2.path().to_str().unwrap(),
+        ],
     );
     let findings = v["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 2, "{v}");
@@ -1253,10 +1626,19 @@ fn cli_multi_target_external_paths_and_tui_git_multi_path() {
 
     let o = kh(
         r.path(),
-        &["tui", "--git", ext1.path().to_str().unwrap(), ext2.path().to_str().unwrap()],
+        &[
+            "tui",
+            "--git",
+            ext1.path().to_str().unwrap(),
+            ext2.path().to_str().unwrap(),
+        ],
     );
     assert!(!o.status.success());
-    assert!(stderr(&o).contains("git mode accepts a single repository path"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("git mode accepts a single repository path"),
+        "{}",
+        stderr(&o)
+    );
 }
 
 #[cfg(unix)]
@@ -1289,7 +1671,11 @@ fn grep_format_lists_matches_in_file_and_line_order() {
     let d = TempDir::new().unwrap();
     // Severity must not reorder grep output: a.env's low finding (line 1) comes
     // before its critical one (line 2), and both before b.env.
-    write(d.path(), "a.env", &format!("API_KEY=\"Xk9#mP2$vL5@nQ8!wR4^tY6&\"\nt={}\n", ghp()));
+    write(
+        d.path(),
+        "a.env",
+        &format!("API_KEY=\"Xk9#mP2$vL5@nQ8!wR4^tY6&\"\nt={}\n", ghp()),
+    );
     write(d.path(), "b.env", &format!("t={}\n", ghp2()));
     let o = kh(d.path(), &["scan", ".", "-f", "grep", "-q"]);
     assert!(o.status.success(), "{}", stderr(&o));
@@ -1316,8 +1702,15 @@ fn custom_keyword_named_rules_are_redacted_like_any_rule() {
     for format in ["json", "sarif"] {
         let o = kh(d.path(), &["scan", ".", "--redact", "-f", format]);
         assert!(o.status.success(), "{}", stderr(&o));
-        assert!(stdout(&o).contains("keyword-acme"), "{format}: {}", stdout(&o));
-        assert!(!stdout(&o).contains(&token), "{format} leaks the value: {}", stdout(&o));
+        assert!(
+            stdout(&o).contains("keyword-acme"),
+            "{format}: {}",
+            stdout(&o)
+        );
+        assert!(
+            !stdout(&o).contains(&token),
+            "{format} leaks the value: {}",
+            stdout(&o)
+        );
     }
 }
-

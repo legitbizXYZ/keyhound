@@ -1,4 +1,6 @@
+use crate::exfil::{collect_exfil, ExfilOptions, ExfilProfile};
 use crate::filter::decode_text;
+use crate::handoff;
 use crate::model::{
     write_file_atomic, write_file_atomic_private, Baseline, CommitInfo, Finding, RuleCategory,
     ScanProgress, ScanReport, Severity,
@@ -173,7 +175,10 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
         if let Some(h) = home_dir() {
             return h;
         }
-    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(h) = home_dir() {
             return h.join(rest);
         }
@@ -198,14 +203,54 @@ pub fn discover_target_presets() -> Vec<TargetPreset> {
     };
 
     if let Some(home) = home_dir() {
-        add("~/.ssh".into(), home.join(".ssh"), "SSH private keys & configs", true);
-        add("~/.aws".into(), home.join(".aws"), "AWS credentials & SSO profiles", true);
-        add("~/.config".into(), home.join(".config"), "CLI & app tokens (gh, gcloud, stripe…)", true);
-        add("~/.kube".into(), home.join(".kube"), "Kubernetes cluster credentials", true);
-        add("~/.docker".into(), home.join(".docker"), "Docker registry auth configs", true);
-        add("~/Downloads".into(), home.join("Downloads"), "password exports, keys, archives, .eml", true);
-        add("~/Desktop".into(), home.join("Desktop"), "ad-hoc .env, keys, seed phrases", true);
-        add("~/Documents".into(), home.join("Documents"), "backups, notes, financial & PII docs", true);
+        add(
+            "~/.ssh".into(),
+            home.join(".ssh"),
+            "SSH private keys & configs",
+            true,
+        );
+        add(
+            "~/.aws".into(),
+            home.join(".aws"),
+            "AWS credentials & SSO profiles",
+            true,
+        );
+        add(
+            "~/.config".into(),
+            home.join(".config"),
+            "CLI & app tokens (gh, gcloud, stripe…)",
+            true,
+        );
+        add(
+            "~/.kube".into(),
+            home.join(".kube"),
+            "Kubernetes cluster credentials",
+            true,
+        );
+        add(
+            "~/.docker".into(),
+            home.join(".docker"),
+            "Docker registry auth configs",
+            true,
+        );
+        add(
+            "~/Downloads".into(),
+            home.join("Downloads"),
+            "password exports, keys, archives, .eml",
+            true,
+        );
+        add(
+            "~/Desktop".into(),
+            home.join("Desktop"),
+            "ad-hoc .env, keys, seed phrases",
+            true,
+        );
+        add(
+            "~/Documents".into(),
+            home.join("Documents"),
+            "backups, notes, financial & PII docs",
+            true,
+        );
         if cfg!(target_os = "macos") {
             add(
                 "~/Library/Mail".into(),
@@ -214,19 +259,42 @@ pub fn discover_target_presets() -> Vec<TargetPreset> {
                 true,
             );
         } else {
-            add("~/Mail".into(), home.join("Mail"), "local mailboxes & attachments", true);
+            add(
+                "~/Mail".into(),
+                home.join("Mail"),
+                "local mailboxes & attachments",
+                true,
+            );
         }
         let zsh_hist = home.join(".zsh_history");
         if zsh_hist.exists() {
-            add("~/.zsh_history".into(), zsh_hist, "leaked CLI tokens & export lines", true);
+            add(
+                "~/.zsh_history".into(),
+                zsh_hist,
+                "leaked CLI tokens & export lines",
+                true,
+            );
         }
         let bash_hist = home.join(".bash_history");
         if bash_hist.exists() {
-            add("~/.bash_history".into(), bash_hist, "leaked CLI tokens & export lines", true);
+            add(
+                "~/.bash_history".into(),
+                bash_hist,
+                "leaked CLI tokens & export lines",
+                true,
+            );
         }
         for (label, rel, hint) in [
-            ("~/.netrc", ".netrc", "plaintext FTP/HTTP/git login passwords"),
-            ("~/.git-credentials", ".git-credentials", "stored git HTTPS tokens & passwords"),
+            (
+                "~/.netrc",
+                ".netrc",
+                "plaintext FTP/HTTP/git login passwords",
+            ),
+            (
+                "~/.git-credentials",
+                ".git-credentials",
+                "stored git HTTPS tokens & passwords",
+            ),
             ("~/.npmrc", ".npmrc", "npm registry auth tokens"),
             ("~/.pypirc", ".pypirc", "PyPI upload tokens & passwords"),
         ] {
@@ -245,7 +313,11 @@ pub fn discover_target_presets() -> Vec<TargetPreset> {
             true,
         );
         for (label, path_str, hint) in [
-            ("/var/www", "/var/www", "web roots, wp-config.php, .env, .htpasswd"),
+            (
+                "/var/www",
+                "/var/www",
+                "web roots, wp-config.php, .env, .htpasswd",
+            ),
             ("/srv/www", "/srv/www", "web roots & app configs"),
             ("/opt", "/opt", "third-party app configs & service creds"),
         ] {
@@ -259,7 +331,12 @@ pub fn discover_target_presets() -> Vec<TargetPreset> {
             }
         }
     }
-    add(".".into(), PathBuf::from("."), "current working directory", false);
+    add(
+        ".".into(),
+        PathBuf::from("."),
+        "current working directory",
+        false,
+    );
     presets
 }
 
@@ -273,12 +350,14 @@ enum MenuFocus {
 enum InputMode {
     Menu,
     MenuEditPath,
+    Settings,
     Rules,
     Normal,
     View,
     Search,
     ConfirmRedact,
     ConfirmBulkIgnore,
+    ConfirmExfil,
     ConfirmQuit,
     Unscanned,
     Help,
@@ -290,6 +369,7 @@ enum KeyAction {
     Quit,
     OpenEditor(PathBuf, usize),
     Rescan,
+    ReloadRules,
     StartScan(MenuScanRequest),
     Copy { text: String, what: &'static str },
 }
@@ -399,6 +479,8 @@ pub struct TuiApp {
     menu_req: MenuScanRequest,
     menu_action: usize,
     menu_focus: MenuFocus,
+    /// Selected row in the settings screen.
+    settings_sel: usize,
     menu_presets: Vec<TargetPreset>,
     menu_preset_sel: usize,
     menu_path_buf: String,
@@ -409,9 +491,14 @@ pub struct TuiApp {
     multi_target: bool,
     /// Active detection rules for the in-TUI rules browser.
     rules: Vec<RuleSpec>,
+    /// Config file in use, shown in Settings.
+    config_path: Option<PathBuf>,
     rules_scroll: usize,
     /// Scroll offset in the Help & Workflows modal.
     help_scroll: usize,
+    /// Where `C` writes files for the host. `None` means use the terminal's
+    /// clipboard/file protocol instead (SSH or a container without a mount).
+    handoff_dir: Option<PathBuf>,
 }
 
 /// A finding shown full screen, wrapped to the terminal width.
@@ -473,14 +560,17 @@ impl TuiApp {
             menu_req,
             menu_action: 0,
             menu_focus: MenuFocus::Actions,
+            settings_sel: 0,
             menu_presets: discover_target_presets(),
             menu_preset_sel: 0,
             menu_path_buf,
             has_scan: true,
             multi_target: false,
             rules: Vec::new(),
+            config_path: None,
             rules_scroll: 0,
             help_scroll: 0,
+            handoff_dir: handoff::default_dir(),
         };
         if !app.filtered_indices.is_empty() {
             app.list_state.select(Some(0));
@@ -514,10 +604,7 @@ impl TuiApp {
         self
     }
 
-    pub fn with_fingerprint_aliases(
-        mut self,
-        aliases: HashMap<String, Vec<String>>,
-    ) -> Self {
+    pub fn with_fingerprint_aliases(mut self, aliases: HashMap<String, Vec<String>>) -> Self {
         self.fingerprint_aliases = aliases;
         self
     }
@@ -985,8 +1072,10 @@ impl TuiApp {
                     0 | 1 => String::new(),
                     n => format!(" (+{} same value in this file)", n - 1),
                 };
-                self.status_message =
-                    format!("ignored{also} · s saves to {}", self.baseline_path.display());
+                self.status_message = format!(
+                    "ignored{also} · s saves to {}",
+                    self.baseline_path.display()
+                );
                 if self.triage_filter != TriageFilter::All {
                     self.recompute_filter();
                 }
@@ -1124,8 +1213,13 @@ impl TuiApp {
 
         // Only whole-buffer matches contain whitespace that may be line breaks on disk.
         let allow_multiline = rule_id == "crypto-seed-phrase" || raw_secret.contains(' ');
-        let removed_lines =
-            redact_in_file(&disk_path, line_num, &raw_secret, &replacement, allow_multiline)?;
+        let removed_lines = redact_in_file(
+            &disk_path,
+            line_num,
+            &raw_secret,
+            &replacement,
+            allow_multiline,
+        )?;
         self.context_cache = None;
         self.view = None;
         self.undo_stack.clear();
@@ -1154,7 +1248,9 @@ impl TuiApp {
                 && !is_whole_file_secret(f)
             {
                 match new_text.as_deref() {
-                    Some(text) if f.rule_id == "crypto-seed-phrase" || f.raw_secret.contains(' ') => {
+                    Some(text)
+                        if f.rule_id == "crypto-seed-phrase" || f.raw_secret.contains(' ') =>
+                    {
                         let norm = new_norm.get_or_insert_with(|| normalize_with_map(text).0);
                         !new_line.unwrap_or_default().contains(&f.raw_secret)
                             && !norm.contains(&f.raw_secret)
@@ -1417,6 +1513,99 @@ impl TuiApp {
         KeyAction::Copy { text, what }
     }
 
+    /// Bytes and a suggested filename for the selected finding: the file on
+    /// disk when it resolves to one, otherwise the content stored with it.
+    fn selected_payload(&self) -> Result<(String, Vec<u8>)> {
+        let idx = self.selected_finding_index().context("nothing selected")?;
+        let f = &self.report.findings[idx];
+        let name = handoff::safe_name(&f.path, &f.fingerprint);
+        let bytes = match self.resolve_disk_path(f) {
+            Some(path) => {
+                fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?
+            }
+            None => f
+                .raw_content
+                .as_deref()
+                .or(Some(f.line_preview.as_str()))
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+        };
+        Ok((name, bytes))
+    }
+
+    /// `C`: write the selected file where the host can see it, or push it
+    /// through the terminal when there is no shared directory.
+    fn send_to_host(&mut self) {
+        let (name, bytes) = match self.selected_payload() {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.status_message = format!("send failed: {e}");
+                return;
+            }
+        };
+        if let Some(dir) = self.handoff_dir.clone() {
+            self.status_message = match handoff::write_unique(&dir, &name, &bytes) {
+                Ok(path) => format!("sent {name} → {}", path.display()),
+                Err(e) => format!("send failed: {e}"),
+            };
+            return;
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if bytes.len() <= handoff::OSC52_LIMIT {
+                self.status_message = match write_terminal(&handoff::osc52(text)) {
+                    Ok(()) => format!("copied {name} to the host clipboard ({} B)", bytes.len()),
+                    Err(e) => format!("copy failed: {e}"),
+                };
+                return;
+            }
+        }
+        if std::env::var("TERM_PROGRAM").is_ok_and(|v| v == "iTerm.app") {
+            self.status_message = match write_terminal(&handoff::iterm2_file(&name, &bytes)) {
+                Ok(()) => format!("sent {name} to iTerm2 ({} B)", bytes.len()),
+                Err(e) => format!("send failed: {e}"),
+            };
+            return;
+        }
+        self.status_message = format!(
+            "{name} is too large or binary for the clipboard · set KEYHOUND_HANDOFF_DIR to a host-mounted folder"
+        );
+    }
+
+    /// Stages credential-bearing files from the scanned target into a
+    /// hash-manifested bundle under the project directory.
+    fn collect_exfil_now(&mut self) {
+        let output = self.project_dir().join("keyhound-exfil");
+        if output.is_dir()
+            && fs::read_dir(&output)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false)
+        {
+            self.status_message = format!(
+                "exfil: {} is not empty · move or remove it first",
+                output.display()
+            );
+            return;
+        }
+        let opts = ExfilOptions {
+            targets: vec![self.root_path.clone()],
+            output: output.clone(),
+            profiles: vec![ExfilProfile::Creds],
+            scan: false,
+            keep_staging: true,
+            ..ExfilOptions::default()
+        };
+        self.status_message = match collect_exfil(&opts, None, None) {
+            Ok(result) => format!(
+                "exfil: {} files · {} → {}",
+                result.manifest.stats.collected,
+                human_size(result.manifest.stats.bytes_collected),
+                result.manifest_path.display()
+            ),
+            Err(e) => format!("exfil failed: {e}"),
+        };
+    }
+
     fn scroll_view(&mut self, delta: isize) {
         if let Some(v) = &mut self.view {
             v.top = v.top.saturating_add_signed(delta);
@@ -1474,7 +1663,8 @@ impl TuiApp {
     fn save_return_mode(&mut self) {
         if !matches!(
             self.mode,
-            InputMode::Rules
+            InputMode::Settings
+                | InputMode::Rules
                 | InputMode::Unscanned
                 | InputMode::Help
                 | InputMode::ConfirmRedact
@@ -1536,9 +1726,9 @@ impl TuiApp {
                 KeyAction::Continue
             }
             5 => {
-                self.rules_scroll = 0;
+                self.settings_sel = 0;
                 self.return_mode = InputMode::Menu;
-                self.mode = InputMode::Rules;
+                self.mode = InputMode::Settings;
                 KeyAction::Continue
             }
             6 => {
@@ -1574,6 +1764,65 @@ impl TuiApp {
         req.paths = vec![preset.path.clone()];
         req.include_ignored |= preset.force_include_ignored;
         self.request_scan(req)
+    }
+
+    /// Actionable rows in Settings: rules, target, host send, exfil, reload.
+    const SETTINGS_ROWS: usize = 5;
+
+    fn activate_setting(&mut self, idx: usize) {
+        match idx {
+            0 => {
+                self.rules_scroll = 0;
+                self.return_mode = InputMode::Settings;
+                self.mode = InputMode::Rules;
+            }
+            1 => self.mode = InputMode::MenuEditPath,
+            2 => {
+                if self.handoff_dir.is_some() {
+                    self.handoff_dir = None;
+                    self.status_message = "send to host: terminal clipboard (OSC 52)".into();
+                } else {
+                    self.handoff_dir = handoff::default_dir();
+                    self.status_message = match &self.handoff_dir {
+                        Some(dir) => format!("send to host: folder {}", dir.display()),
+                        None => "no host-mounted folder · set KEYHOUND_HANDOFF_DIR".into(),
+                    };
+                }
+            }
+            3 => {
+                self.return_mode = InputMode::Settings;
+                self.mode = InputMode::ConfirmExfil;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_settings_key(&mut self, code: KeyCode, ctrl: bool, alt: bool) -> KeyAction {
+        if ctrl || alt {
+            return KeyAction::Continue;
+        }
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('m') => {
+                self.mode = InputMode::Menu;
+                self.menu_focus = MenuFocus::Actions;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.settings_sel = (self.settings_sel + 1) % Self::SETTINGS_ROWS;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.settings_sel =
+                    (self.settings_sel + Self::SETTINGS_ROWS - 1) % Self::SETTINGS_ROWS;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if self.settings_sel == 4 => {
+                return KeyAction::ReloadRules;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate_setting(self.settings_sel),
+            KeyCode::Char('r') => self.activate_setting(0),
+            KeyCode::Char('t') => self.activate_setting(1),
+            KeyCode::Char('R') => return KeyAction::ReloadRules,
+            _ => {}
+        }
+        KeyAction::Continue
     }
 
     fn handle_menu_key(&mut self, code: KeyCode, ctrl: bool, alt: bool) -> KeyAction {
@@ -1738,9 +1987,24 @@ impl TuiApp {
         }
         // Only Shift may accompany a letter: Ctrl-E must not export, nor Alt-S save.
         let alt = modifiers.contains(KeyModifiers::ALT);
+        // `m` always gets back to the launch menu from a read-only overlay.
+        // Text-entry modes keep the character for their input.
+        if !ctrl
+            && !alt
+            && code == KeyCode::Char('m')
+            && matches!(
+                self.mode,
+                InputMode::Rules | InputMode::Unscanned | InputMode::Help
+            )
+        {
+            self.mode = InputMode::Menu;
+            self.menu_focus = MenuFocus::Actions;
+            return KeyAction::Continue;
+        }
         match self.mode {
             InputMode::Menu => return self.handle_menu_key(code, ctrl, alt),
             InputMode::MenuEditPath => self.handle_menu_edit_path_key(code, ctrl, alt),
+            InputMode::Settings => return self.handle_settings_key(code, ctrl, alt),
             InputMode::Rules => {
                 let max_scroll = self.rules.len().saturating_sub(1);
                 match code {
@@ -1832,6 +2096,7 @@ impl TuiApp {
                 }
                 KeyCode::Char('y') => return self.copy_selected_location(),
                 KeyCode::Char('Y') => return self.copy_selected_value(),
+                KeyCode::Char('C') => self.send_to_host(),
                 KeyCode::Char('U') => self.open_unscanned(InputMode::Normal),
                 KeyCode::Char('m') => {
                     self.mode = InputMode::Menu;
@@ -1888,9 +2153,7 @@ impl TuiApp {
                     let cut = trimmed
                         .char_indices()
                         .rev()
-                        .find(|&(_, c)| {
-                            c.is_whitespace() || matches!(c, '/' | ':' | '-' | '_')
-                        })
+                        .find(|&(_, c)| c.is_whitespace() || matches!(c, '/' | ':' | '-' | '_'))
                         .map_or(0, |(i, c)| i + c.len_utf8());
                     self.search_query.truncate(cut);
                     self.recompute_filter();
@@ -1919,8 +2182,20 @@ impl TuiApp {
                 }
                 self.mode = InputMode::Normal;
             }
+            InputMode::ConfirmExfil => {
+                if matches!(
+                    code,
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y')
+                ) {
+                    self.collect_exfil_now();
+                }
+                self.mode = self.return_mode;
+            }
             InputMode::ConfirmQuit => match code {
-                KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                KeyCode::Char('s')
+                | KeyCode::Char('S')
+                | KeyCode::Char('y')
+                | KeyCode::Char('Y') => {
                     let out = self.baseline_path.clone();
                     match self.save_baseline(&out) {
                         Ok(_) => {
@@ -2313,7 +2588,22 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
             Err(e) => last_err = Some(e.into()),
         }
     }
+    // No local clipboard utility (common over SSH or in a container): let the
+    // terminal put the text on the host clipboard instead.
+    if write_terminal(&handoff::osc52(text)).is_ok() {
+        return Ok(());
+    }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no clipboard utility found")))
+}
+
+/// Writes a terminal escape sequence straight to stdout. These sequences are
+/// invisible, so the next TUI draw simply paints over them.
+fn write_terminal(seq: &str) -> Result<()> {
+    use std::io::Write;
+    let mut out = io::stdout();
+    out.write_all(seq.as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 struct TerminalGuard;
@@ -2349,6 +2639,10 @@ pub struct TuiOptions<'a> {
     pub initial_menu: MenuScanRequest,
     /// Active detection rules for the in-TUI rules browser.
     pub rules: Vec<RuleSpec>,
+    /// Config file in use, shown in Settings.
+    pub config_path: Option<PathBuf>,
+    /// Rebuilds rules/config from disk for Settings.
+    pub reload_rules: &'a (dyn Fn() -> Result<Vec<RuleSpec>> + Sync),
     /// Runs the current scan again (for `R` in triage).
     pub rescan: &'a (dyn Fn(Arc<ScanProgress>) -> Result<RescanOutcome> + Sync),
     /// Runs any scan configured from the launch menu.
@@ -2383,14 +2677,8 @@ impl ScanContext {
                     ("filesystem", targets[0].clone())
                 }
             }
-            MenuScanMode::GitHistory => (
-                "git history",
-                format!("git history of {}", targets[0]),
-            ),
-            MenuScanMode::GitStaged => (
-                "git staged",
-                format!("staged changes in {}", targets[0]),
-            ),
+            MenuScanMode::GitHistory => ("git history", format!("git history of {}", targets[0])),
+            MenuScanMode::GitStaged => ("git staged", format!("staged changes in {}", targets[0])),
         };
         let mut options = Vec::new();
         if req.include_pii {
@@ -2492,8 +2780,10 @@ pub fn run_tui(opts: TuiOptions) -> Result<usize> {
         app.show_unredacted = opts.plaintext;
         if let Some(u) = app.report.stats.unscanned.first() {
             let n = app.report.stats.unscanned.len();
-            app.status_message =
-                format!("{n} not scanned, e.g. {} ({}) · U lists all", u.path, u.reason);
+            app.status_message = format!(
+                "{n} not scanned, e.g. {} ({}) · U lists all",
+                u.path, u.reason
+            );
         }
     }
     let mut last_menu_req: Option<MenuScanRequest> = None;
@@ -2516,6 +2806,15 @@ pub fn run_tui(opts: TuiOptions) -> Result<usize> {
                 app.status_message = match copy_to_clipboard(&text) {
                     Ok(()) => format!("copied {what} to clipboard"),
                     Err(e) => format!("copy failed: {e}"),
+                };
+            }
+            KeyAction::ReloadRules => {
+                app.status_message = match (opts.reload_rules)() {
+                    Ok(rules) => {
+                        app.rules = rules;
+                        format!("reloaded {} rules", app.rules.len())
+                    }
+                    Err(e) => format!("reload failed: {e:#}"),
                 };
             }
             KeyAction::StartScan(req) => {
@@ -2583,49 +2882,15 @@ pub fn run_tui(opts: TuiOptions) -> Result<usize> {
 // Rendering
 // ---------------------------------------------------------------------------
 
-mod theme {
-    use super::*;
-
-    // 256-colour palette: renders the same on every modern terminal.
-    pub const ACCENT: Color = Color::Indexed(43);
-    pub const TEXT: Color = Color::Indexed(252);
-    pub const DIM: Color = Color::Indexed(244);
-    pub const FAINT: Color = Color::Indexed(239);
-    pub const SELECTED: Color = Color::Indexed(236);
-    pub const VALUE: Color = Color::Indexed(222);
-    pub const OK: Color = Color::Indexed(78);
-
-    pub fn severity(sev: Severity) -> Color {
-        match sev {
-            Severity::Critical => Color::Indexed(203),
-            Severity::High => Color::Indexed(209),
-            Severity::Medium => Color::Indexed(221),
-            Severity::Low => Color::Indexed(110),
-        }
-    }
-
-    pub fn severity_label(sev: Severity) -> &'static str {
-        match sev {
-            Severity::Critical => "CRIT",
-            Severity::High => "HIGH",
-            Severity::Medium => "MED ",
-            Severity::Low => "LOW ",
-        }
-    }
-
-    pub fn fg(c: Color) -> Style {
-        Style::default().fg(c)
-    }
-
-    pub fn bold(c: Color) -> Style {
-        Style::default().fg(c).add_modifier(Modifier::BOLD)
-    }
-}
+mod theme;
 
 use theme::{bold, fg};
 
 /// Smallest terminal (columns, rows) anything is drawn on.
 const MIN_SIZE: (u16, u16) = (8, 4);
+
+/// Below this width triage falls back to the stacked list/detail layout.
+const INSPECTOR_MIN_WIDTH: u16 = 110;
 
 fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
     let area = frame.area();
@@ -2645,9 +2910,17 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
         return;
     }
     let menu_bg = matches!(app.mode, InputMode::Menu | InputMode::MenuEditPath)
-        || (matches!(app.mode, InputMode::Help | InputMode::Rules | InputMode::ConfirmQuit)
-            && (matches!(app.return_mode, InputMode::Menu | InputMode::MenuEditPath)
-                || !app.has_scan));
+        || (matches!(
+            app.mode,
+            InputMode::Help
+                | InputMode::Rules
+                | InputMode::Settings
+                | InputMode::ConfirmQuit
+                | InputMode::ConfirmExfil
+        ) && (matches!(
+            app.return_mode,
+            InputMode::Menu | InputMode::MenuEditPath | InputMode::Settings
+        ) || !app.has_scan));
     let view_bg = !menu_bg
         && (app.mode == InputMode::View
             || (matches!(
@@ -2665,6 +2938,8 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
         draw_menu(frame, app);
     } else if view_bg && app.selected_finding_index().is_some() {
         draw_view(frame, app);
+    } else if area.width >= INSPECTOR_MIN_WIDTH && !app.report.findings.is_empty() {
+        draw_inspector(frame, app, area);
     } else {
         draw_header(frame, app, rows[0]);
         draw_divider(frame, app, rows[1]);
@@ -2675,8 +2950,10 @@ fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
     match app.mode {
         InputMode::ConfirmRedact => draw_confirm_redact(frame, app),
         InputMode::ConfirmBulkIgnore => draw_confirm_bulk_ignore(frame, app),
+        InputMode::ConfirmExfil => draw_confirm_exfil(frame, app),
         InputMode::ConfirmQuit => draw_confirm_quit(frame, app),
         InputMode::Unscanned => draw_unscanned(frame, app),
+        InputMode::Settings => draw_settings(frame, app),
         InputMode::Rules => draw_rules(frame, app),
         InputMode::Help => draw_help(frame, app),
         _ => {}
@@ -2745,7 +3022,10 @@ fn draw_scanning(
         top_cols[1],
     );
     frame.render_widget(
-        Paragraph::new(Span::styled("─".repeat(area.width as usize), fg(theme::FAINT))),
+        Paragraph::new(Span::styled(
+            "─".repeat(area.width as usize),
+            fg(theme::FAINT),
+        )),
         rows[1],
     );
 
@@ -2772,7 +3052,10 @@ fn draw_scanning(
     } else {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(7.min(rows[2].height / 2)), Constraint::Min(6)])
+            .constraints([
+                Constraint::Length(7.min(rows[2].height / 2)),
+                Constraint::Min(6),
+            ])
             .split(rows[2])
     };
 
@@ -2788,7 +3071,11 @@ fn draw_scanning(
             format!(
                 "  · {} {}",
                 ctx.targets.len(),
-                if ctx.targets.len() == 1 { "target" } else { "targets" }
+                if ctx.targets.len() == 1 {
+                    "target"
+                } else {
+                    "targets"
+                }
             ),
             fg(theme::DIM),
         ),
@@ -2802,7 +3089,11 @@ fn draw_scanning(
     } else {
         2
     };
-    let dot = if (tick / 4).is_multiple_of(2) { "●" } else { "◉" };
+    let dot = if (tick / 4).is_multiple_of(2) {
+        "●"
+    } else {
+        "◉"
+    };
     for t in ctx.targets.iter().take(max_targets) {
         let shown = left_truncate(t, (left_inner.width as usize).saturating_sub(3).max(8));
         left_lines.push(Line::from(vec![
@@ -2846,9 +3137,18 @@ fn draw_scanning(
         left_lines.push(sev_row("LOW ", low, Severity::Low));
     } else {
         left_lines.push(Line::from(vec![
-            Span::styled(format!("CRIT {crit}  "), bold(theme::severity(Severity::Critical))),
-            Span::styled(format!("HIGH {high}  "), bold(theme::severity(Severity::High))),
-            Span::styled(format!("MED {med}  "), bold(theme::severity(Severity::Medium))),
+            Span::styled(
+                format!("CRIT {crit}  "),
+                bold(theme::severity(Severity::Critical)),
+            ),
+            Span::styled(
+                format!("HIGH {high}  "),
+                bold(theme::severity(Severity::High)),
+            ),
+            Span::styled(
+                format!("MED {med}  "),
+                bold(theme::severity(Severity::Medium)),
+            ),
             Span::styled(format!("LOW {low}"), fg(theme::DIM)),
         ]));
     }
@@ -2892,7 +3192,11 @@ fn draw_scanning(
         let seg = (bar_w / 4).clamp(4, 14);
         let travel = bar_w.saturating_sub(seg).max(1);
         let phase = tick % (travel * 2);
-        let pos = if phase <= travel { phase } else { travel * 2 - phase };
+        let pos = if phase <= travel {
+            phase
+        } else {
+            travel * 2 - phase
+        };
         let left = pos.min(bar_w);
         let mid = seg.min(bar_w - left);
         let right = bar_w - left - mid;
@@ -2963,7 +3267,11 @@ fn draw_scanning(
             Span::styled("───", fg(theme::FAINT)),
             Span::styled(
                 header_title,
-                bold(if findings > 0 { theme::VALUE } else { theme::DIM }),
+                bold(if findings > 0 {
+                    theme::VALUE
+                } else {
+                    theme::DIM
+                }),
             ),
             Span::styled("─".repeat(rule_fill), fg(theme::FAINT)),
         ])];
@@ -3085,7 +3393,10 @@ fn draw_menu(frame: &mut Frame, app: &TuiApp) {
         top_cols[1],
     );
     frame.render_widget(
-        Paragraph::new(Span::styled("─".repeat(area.width as usize), fg(theme::FAINT))),
+        Paragraph::new(Span::styled(
+            "─".repeat(area.width as usize),
+            fg(theme::FAINT),
+        )),
         rows[1],
     );
 
@@ -3232,29 +3543,33 @@ fn draw_menu_actions(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let target_label =
-        left_truncate(&app.menu_path_buf, (inner.width as usize).saturating_sub(34).max(10));
-    let checked_n = app.menu_presets.iter().filter(|p| p.selected && p.exists).count();
+    let target_label = left_truncate(
+        &app.menu_path_buf,
+        (inner.width as usize).saturating_sub(34).max(10),
+    );
+    let checked_n = app
+        .menu_presets
+        .iter()
+        .filter(|p| p.selected && p.exists)
+        .count();
     let existing_n = app.menu_presets.iter().filter(|p| p.exists).count();
     let targets_hint = if checked_n > 0 {
         format!("{checked_n} selected · multi-dir parallel")
     } else {
         format!("{existing_n} found (~/.ssh, ~/.aws, ~/.config, /etc…)")
     };
-    let rules_hint = if app.rules.is_empty() {
-        "built-in + custom".to_string()
-    } else {
-        format!("{} active", app.rules.len())
-    };
-
     let items: [(&str, &str, String); 7] = [
         ("1", "Scan working tree", target_label.clone()),
         ("2", "High-value directories", targets_hint),
         ("3", "Scan git history", target_label.clone()),
         ("4", "Scan staged changes", target_label),
         ("5", "Change target path", "edit path (t)".into()),
-        ("6", "Browse detection rules", rules_hint),
-        ("7", "Help & example workflows", "shortcuts & guides (?)".into()),
+        ("6", "Settings", "scan options & rules".into()),
+        (
+            "7",
+            "Help & example workflows",
+            "shortcuts & guides (?)".into(),
+        ),
     ];
 
     let mut lines: Vec<Line> = Vec::new();
@@ -3323,10 +3638,14 @@ fn draw_menu_actions(frame: &mut Frame, app: &TuiApp, area: Rect) {
         lines.push(Line::from(row));
     }
 
-    // Options toggles neatly integrated underneath inside the same clean pane.
+    // Scan options stay on the main menu; Settings is for configuration.
     let toggle = |on: bool, key: &'static str, name: &'static str| -> Vec<Span<'static>> {
         let mark = if on { "✓" } else { " " };
-        let box_style = if on { bold(theme::OK) } else { fg(theme::FAINT) };
+        let box_style = if on {
+            bold(theme::OK)
+        } else {
+            fg(theme::FAINT)
+        };
         let name_style = if on { fg(theme::TEXT) } else { fg(theme::DIM) };
         vec![
             Span::styled(format!("[{mark}] "), box_style),
@@ -3362,7 +3681,11 @@ fn draw_menu_actions(frame: &mut Frame, app: &TuiApp, area: Rect) {
 }
 
 fn draw_menu_targets(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let checked_n = app.menu_presets.iter().filter(|p| p.selected && p.exists).count();
+    let checked_n = app
+        .menu_presets
+        .iter()
+        .filter(|p| p.selected && p.exists)
+        .count();
     let title = if checked_n > 0 {
         format!(" high-value directories · {checked_n} selected ")
     } else {
@@ -3404,7 +3727,13 @@ fn draw_menu_targets(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .min(18);
     let hint_w = (inner.width as usize).saturating_sub(label_w + 10);
 
-    for (i, preset) in app.menu_presets.iter().enumerate().skip(scroll).take(list_h) {
+    for (i, preset) in app
+        .menu_presets
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(list_h)
+    {
         let is_cur = i == sel;
         let bg = if is_cur {
             Style::default().bg(theme::SELECTED)
@@ -3467,6 +3796,119 @@ fn draw_menu_targets(frame: &mut Frame, app: &TuiApp, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_settings(frame: &mut Frame, app: &TuiApp) {
+    let inner = modal(frame, 84, 15, theme::ACCENT, "settings · configuration");
+    let handoff = match &app.handoff_dir {
+        Some(dir) => format!("folder · {}", dir.display()),
+        None => "terminal clipboard (OSC 52)".into(),
+    };
+    let rows: [(&str, &str, String); 5] = [
+        (
+            "r",
+            "Browse detection rules",
+            format!("{} active", app.rules.len()),
+        ),
+        ("t", "Change target path", app.menu_path_buf.clone()),
+        ("C", "Send to host", handoff),
+        (
+            "L",
+            "Red-team collection (exfil)",
+            "collect creds → keyhound-exfil".into(),
+        ),
+        (
+            "R",
+            "Reload rules & config",
+            app.config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "auto / built-in".into()),
+        ),
+    ];
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, (key, label, hint)) in rows.iter().enumerate() {
+        let selected = app.settings_sel == i;
+        let bg = if selected {
+            Style::default().bg(theme::SELECTED)
+        } else {
+            Style::default()
+        };
+        let bar = if selected {
+            Span::styled("▌ ", fg(theme::ACCENT).bg(theme::SELECTED))
+        } else {
+            Span::raw("  ")
+        };
+        let label_style = if selected {
+            bold(theme::TEXT).bg(theme::SELECTED)
+        } else {
+            fg(theme::TEXT)
+        };
+        let hint = left_truncate(hint, (inner.width as usize).saturating_sub(34).max(10));
+        lines.push(Line::from(vec![
+            bar,
+            Span::styled(format!("{key}  "), bold(theme::ACCENT).patch(bg)),
+            Span::styled(format!("{label:<26}"), label_style),
+            Span::styled(hint, fg(theme::DIM).patch(bg)),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        fg(theme::FAINT),
+    )));
+    let key_set = std::env::var("KEYHOUND_FINGERPRINT_KEY").is_ok_and(|v| !v.is_empty());
+    lines.push(Line::from(vec![
+        Span::styled("config         ", bold(theme::DIM)),
+        Span::styled(
+            left_truncate(
+                &app.config_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "auto / built-in".into()),
+                inner.width as usize,
+            ),
+            fg(theme::VALUE),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("baseline       ", bold(theme::DIM)),
+        Span::styled(
+            left_truncate(
+                &app.baseline_path.display().to_string(),
+                inner.width as usize,
+            ),
+            fg(theme::VALUE),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("fingerprint key ", bold(theme::DIM)),
+        Span::styled(
+            if key_set { "set" } else { "not set" },
+            fg(if key_set { theme::OK } else { theme::FAINT }),
+        ),
+        Span::styled("  (KEYHOUND_FINGERPRINT_KEY)", fg(theme::FAINT)),
+    ]));
+    lines.push(Line::from(""));
+    if !app.status_message.is_empty() {
+        lines.push(Line::from(Span::styled(
+            left_truncate(&app.status_message, inner.width as usize),
+            fg(theme::VALUE),
+        )));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("enter/space", bold(theme::ACCENT)),
+        Span::styled(" run  ", fg(theme::FAINT)),
+        Span::styled("j/k", bold(theme::ACCENT)),
+        Span::styled(" move  ", fg(theme::FAINT)),
+        Span::styled("m", bold(theme::ACCENT)),
+        Span::styled(" menu  ", fg(theme::FAINT)),
+        Span::styled("esc", bold(theme::ACCENT)),
+        Span::styled(" close", fg(theme::FAINT)),
+    ]));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_rules(frame: &mut Frame, app: &mut TuiApp) {
     let total = app.rules.len();
     let title = format!("detection rules ({total})");
@@ -3491,7 +3933,10 @@ fn draw_rules(frame: &mut Frame, app: &mut TuiApp) {
             let id_pad = " ".repeat(26usize.saturating_sub(UnicodeWidthStr::width(id.as_str())));
             let desc_w = inner_w.saturating_sub(44).max(8);
             Line::from(vec![
-                Span::styled(theme::severity_label(r.severity), bold(theme::severity(r.severity))),
+                Span::styled(
+                    theme::severity_label(r.severity),
+                    bold(theme::severity(r.severity)),
+                ),
                 Span::raw("  "),
                 Span::styled(format!("{id}{id_pad}  "), fg(theme::TEXT)),
                 Span::styled(format!("{:<9}  ", r.category.as_str()), fg(theme::ACCENT)),
@@ -3516,6 +3961,8 @@ fn draw_rules(frame: &mut Frame, app: &mut TuiApp) {
     lines.push(Line::from(vec![
         Span::styled("j/k", bold(theme::DIM)),
         Span::styled(" scroll   ", fg(theme::FAINT)),
+        Span::styled("m", bold(theme::DIM)),
+        Span::styled(" menu   ", fg(theme::FAINT)),
         Span::styled("esc", bold(theme::DIM)),
         Span::styled(" close", fg(theme::FAINT)),
         Span::styled(pos_hint, fg(theme::FAINT)),
@@ -3623,7 +4070,11 @@ fn draw_divider(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Span::styled("─".repeat(bar_w - filled), fg(theme::FAINT)),
         Span::styled(
             label,
-            fg(if triaged == total { theme::OK } else { theme::DIM }),
+            fg(if triaged == total {
+                theme::OK
+            } else {
+                theme::DIM
+            }),
         ),
     ]);
     frame.render_widget(Paragraph::new(line), area);
@@ -3729,7 +4180,10 @@ fn draw_header(frame: &mut Frame, app: &TuiApp, area: Rect) {
             counts.push(Span::styled("│ ", fg(theme::FAINT)));
             counts.push(Span::styled(format!("{open} open"), fg(theme::TEXT)));
             if ignored > 0 {
-                counts.push(Span::styled(format!(" · {ignored} ignored"), fg(theme::DIM)));
+                counts.push(Span::styled(
+                    format!(" · {ignored} ignored"),
+                    fg(theme::DIM),
+                ));
             }
             if cleaned > 0 {
                 counts.push(Span::styled(
@@ -3749,10 +4203,7 @@ fn draw_header(frame: &mut Frame, app: &TuiApp, area: Rect) {
         filters.push(Span::raw(" "));
     };
     if app.unsaved_baseline {
-        chip(
-            "unsaved".into(),
-            fg(theme::VALUE).bg(theme::SELECTED),
-        );
+        chip("unsaved".into(), fg(theme::VALUE).bg(theme::SELECTED));
     }
     if !app.show_unredacted {
         chip("masked".into(), fg(theme::DIM).bg(theme::SELECTED));
@@ -3815,7 +4266,303 @@ fn draw_header(frame: &mut Frame, app: &TuiApp, area: Rect) {
     );
 }
 
+/// Wide-screen triage: persistent filter rail, findings list, detail pane and a
+/// contextual action bar. Everything the stacked layout can do stays reachable
+/// through the same keys.
+fn draw_inspector(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // identity + saved state
+            Constraint::Length(1), // triage progress
+            Constraint::Min(3),    // rail · list · detail
+            Constraint::Length(1), // contextual actions
+        ])
+        .split(area);
+
+    draw_inspector_top(frame, app, rows[0]);
+    draw_divider(frame, app, rows[1]);
+
+    let rail_w = 20u16.min(rows[2].width / 4).max(16);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(rail_w), Constraint::Min(0)])
+        .split(rows[2]);
+    draw_filter_rail(frame, app, cols[0]);
+    // One blank column between the rail's border and the findings list.
+    let body = Rect {
+        x: cols[1].x + 1,
+        width: cols[1].width.saturating_sub(1),
+        ..cols[1]
+    };
+    draw_body_panes(frame, app, body, true);
+
+    draw_action_bar(frame, app, rows[3]);
+}
+
+fn draw_inspector_top(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let s = &app.report.stats;
+    let mut parts: Vec<(String, Style)> = Vec::new();
+    if !s.unscanned.is_empty() {
+        parts.push((
+            format!("{} not scanned", s.unscanned.len()),
+            fg(theme::VALUE),
+        ));
+    }
+    parts.push((format!("{} files", s.files_scanned), fg(theme::FAINT)));
+    if s.commits_scanned > 0 {
+        parts.push((format!("{} commits", s.commits_scanned), fg(theme::FAINT)));
+    }
+    parts.push((human_size(s.bytes_scanned), fg(theme::FAINT)));
+    parts.push((format!("{} ms", s.duration_ms), fg(theme::FAINT)));
+
+    let mut right: Vec<Span> = vec![if app.unsaved_baseline {
+        Span::styled("● unsaved", bold(theme::VALUE))
+    } else {
+        Span::styled("✓ saved", fg(theme::OK))
+    }];
+    for (i, (text, style)) in parts.into_iter().enumerate() {
+        if i == 0 {
+            right.push(Span::styled("  ·  ", fg(theme::FAINT)));
+        } else {
+            right.push(Span::styled(" · ", fg(theme::FAINT)));
+        }
+        right.push(Span::styled(text, style));
+    }
+
+    let right_w: usize = right
+        .iter()
+        .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
+        .sum();
+    let right_w = (right_w as u16).min(area.width.saturating_sub(14));
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(14), Constraint::Length(right_w)])
+        .split(area);
+
+    let room = (cols[0].width as usize).saturating_sub(10);
+    let root = left_truncate(&app.root_path.display().to_string(), room);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" keyhound", bold(theme::ACCENT)),
+            Span::styled(format!("  {root}"), fg(theme::DIM)),
+        ])),
+        cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(right)).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+/// The visible filter state, with counts, so nothing is hidden behind a cycle key.
+fn draw_filter_rail(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(fg(theme::FAINT))
+        .padding(Padding::new(1, 1, 0, 0));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let w = inner.width as usize;
+    if w < 8 || inner.height == 0 {
+        return;
+    }
+
+    let row =
+        |mark: &str, label: &str, count: usize, color: Color, active: bool| -> Line<'static> {
+            let num = count.to_string();
+            let used = 2 + UnicodeWidthStr::width(label) + UnicodeWidthStr::width(num.as_str());
+            let pad = w.saturating_sub(used);
+            let bg = if active {
+                Style::default().bg(theme::SELECTED)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(format!("{mark} "), bold(color).patch(bg)),
+                Span::styled(label.to_string(), fg(color).patch(bg)),
+                Span::styled(" ".repeat(pad), bg),
+                Span::styled(
+                    num,
+                    if active {
+                        bold(theme::TEXT)
+                    } else {
+                        fg(theme::DIM)
+                    }
+                    .patch(bg),
+                ),
+            ])
+        };
+    let section = |label: &'static str, extra: String| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(label, bold(theme::DIM)),
+            Span::styled(extra, fg(theme::FAINT)),
+        ])
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("FINDINGS", bold(theme::ACCENT)),
+            Span::styled(
+                format!(
+                    "  {}/{}",
+                    app.filtered_indices.len(),
+                    app.report.findings.len()
+                ),
+                fg(theme::DIM),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    let sev_extra = app
+        .severity_filter
+        .map(|sev| format!("  ≥ {}", sev.as_str()))
+        .unwrap_or_default();
+    lines.push(section("SEVERITY", sev_extra));
+    for sev in [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+    ] {
+        let n = app
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.severity == sev)
+            .count();
+        let label = theme::severity_label(sev).trim_end().to_lowercase();
+        lines.push(row(
+            "●",
+            &label,
+            n,
+            theme::severity(sev),
+            app.severity_filter == Some(sev),
+        ));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(section("CATEGORY", String::new()));
+    for cat in [
+        RuleCategory::Secret,
+        RuleCategory::Financial,
+        RuleCategory::Pii,
+    ] {
+        let n = app
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.category == cat)
+            .count();
+        lines.push(row(
+            "◆",
+            cat.as_str(),
+            n,
+            theme::TEXT,
+            app.category_filter == Some(cat),
+        ));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(section("STATUS", String::new()));
+    let count = |status: TriageStatus| app.statuses.iter().filter(|&&s| s == status).count();
+    let (open, ignored, cleaned) = (
+        count(TriageStatus::Open),
+        count(TriageStatus::Ignored),
+        count(TriageStatus::Cleaned),
+    );
+    lines.push(row(
+        "●",
+        "all",
+        app.report.findings.len(),
+        theme::TEXT,
+        app.triage_filter == TriageFilter::All,
+    ));
+    lines.push(row(
+        "○",
+        "open",
+        open,
+        theme::TEXT,
+        app.triage_filter == TriageFilter::OpenOnly,
+    ));
+    lines.push(row(
+        "✓",
+        "triaged",
+        ignored + cleaned,
+        theme::OK,
+        app.triage_filter == TriageFilter::TriagedOnly,
+    ));
+    let handled = format!("ign {ignored} · red {cleaned}");
+    lines.push(Line::from(Span::styled(
+        right_truncate(&format!("  {handled}"), w),
+        fg(theme::FAINT),
+    )));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("SORT  ", bold(theme::DIM)),
+        Span::styled(app.sort_order.label(), fg(theme::TEXT)),
+    ]));
+    if inner.height as usize > lines.len() + 1 {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("f c o S  cycle", fg(theme::FAINT))));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Whether the selected finding can be redacted in place, mirroring `start_redact`.
+fn can_redact(app: &TuiApp, idx: usize) -> bool {
+    let f = &app.report.findings[idx];
+    app.statuses[idx] != TriageStatus::Cleaned
+        && !is_whole_file_secret(f)
+        && !is_keyword_rule(&f.rule_id, &f.description)
+        && !crate::mail::is_mail_path(Path::new(&f.path))
+        && app.resolve_disk_path(f).is_some()
+}
+
+fn draw_action_bar(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    if !app.status_message.is_empty() {
+        frame.render_widget(Paragraph::new(status_line(&app.status_message)), area);
+        return;
+    }
+    let mut keys: Vec<(&'static str, &'static str)> = Vec::new();
+    match app.selected_finding_index() {
+        Some(idx) => {
+            keys.push(("enter", "view"));
+            let status = app.statuses[idx];
+            keys.push((
+                "i",
+                if status == TriageStatus::Ignored {
+                    "unignore"
+                } else {
+                    "ignore"
+                },
+            ));
+            if can_redact(app, idx) {
+                keys.push(("r", "redact"));
+            }
+            if app.resolve_disk_path(&app.report.findings[idx]).is_some() {
+                keys.push(("v", "edit"));
+            }
+            keys.push(("u", if app.show_unredacted { "hide" } else { "show" }));
+            keys.push(("y", "copy"));
+            keys.push(("C", "send"));
+            keys.push(("s", "save"));
+            keys.push(("m", "menu"));
+            keys.push(("?", "help"));
+        }
+        None => keys.extend([("m", "menu"), ("R", "rescan"), ("q", "quit"), ("?", "help")]),
+    }
+    frame.render_widget(Paragraph::new(key_hints(&keys, area.width)), area);
+}
+
 fn draw_body(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let wide = area.width >= 110;
+    draw_body_panes(frame, app, area, wide);
+}
+
+fn draw_body_panes(frame: &mut Frame, app: &mut TuiApp, area: Rect, wide: bool) {
     if app.report.findings.is_empty() {
         let msg = Paragraph::new(vec![
             Line::from(Span::styled("✓", bold(theme::OK))),
@@ -3828,7 +4575,6 @@ fn draw_body(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         return;
     }
 
-    let wide = area.width >= 110;
     let panes = if wide {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -3959,7 +4705,8 @@ fn draw_list(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
             .bg(theme::SELECTED)
             .add_modifier(Modifier::BOLD),
     );
-    let mut visible = ListState::default().with_selected(selected.map(|s| s.saturating_sub(offset)));
+    let mut visible =
+        ListState::default().with_selected(selected.map(|s| s.saturating_sub(offset)));
     frame.render_stateful_widget(list, list_area, &mut visible);
 
     if has_scrollbar {
@@ -4055,7 +4802,11 @@ fn draw_detail(frame: &mut Frame, app: &TuiApp, idx: usize, area: Rect) {
     };
     // Wrapped, so a long key is readable in full; half the pane is left for context.
     // A whole-file finding's value is only its header, which the source shows anyway.
-    let max_rows = if is_whole_file_secret(f) { 1 } else { (height / 2).max(1) };
+    let max_rows = if is_whole_file_secret(f) {
+        1
+    } else {
+        (height / 2).max(1)
+    };
     let (text, _) = display_line(value, &[]);
     let chars: Vec<char> = text.chars().collect();
     let ranges = wrap(&chars, width);
@@ -4101,20 +4852,33 @@ fn draw_detail(frame: &mut Frame, app: &TuiApp, idx: usize, area: Rect) {
     // Roomy when the source still gets a few lines, otherwise only what matters.
     let essential = 2 + value_rows.len() + commit.is_some() as usize;
     let mut lines = vec![title];
-    let roomy = height >= essential + 6 + 5;
+    let roomy = height >= essential + 8 + 4;
     if roomy {
-        lines.push(Line::from(Span::styled(f.description.clone(), fg(theme::DIM))));
-        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("VALUE  ", bold(theme::DIM)),
+            Span::styled(
+                if app.show_unredacted {
+                    "shown · u hides"
+                } else {
+                    "masked · u reveals"
+                },
+                fg(theme::FAINT),
+            ),
+        ]));
         lines.extend(value_rows);
         lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            f.description.clone(),
+            fg(theme::DIM),
+        )));
         lines.push(location_line(f));
         lines.extend(commit);
         lines.push(Line::from(Span::styled(
-            format!("fp {} · entropy {:.2}", f.fingerprint, f.entropy),
+            remediation_hint(app, f),
             fg(theme::FAINT),
         )));
         lines.push(Line::from(Span::styled(
-            remediation_hint(app, f),
+            format!("fp {} · entropy {:.2}", f.fingerprint, f.entropy),
             fg(theme::FAINT),
         )));
     } else {
@@ -4166,7 +4930,11 @@ fn display_line(raw: &str, marks: &[(usize, usize)]) -> (String, Vec<(usize, usi
             out.push_str("    ");
             len += 4;
         } else {
-            out.push(if is_terminal_control(c) { '\u{fffd}' } else { c });
+            out.push(if is_terminal_control(c) {
+                '\u{fffd}'
+            } else {
+                c
+            });
             len += 1;
         }
     }
@@ -4203,7 +4971,10 @@ fn mark_spans(chars: &[char], marks: &[(usize, usize)], base: Style) -> Vec<Span
     let mut pos = 0;
     let mut push = |from: usize, to: usize, style: Style| {
         if from < to {
-            spans.push(Span::styled(chars[from..to].iter().collect::<String>(), style));
+            spans.push(Span::styled(
+                chars[from..to].iter().collect::<String>(),
+                style,
+            ));
         }
     };
     for &(s, e) in marks {
@@ -4241,7 +5012,12 @@ fn hide_values(text: &str, values: &[(&str, &str)]) -> String {
         end: map_norm_to_orig(r.end, &shifts).min(text.len()),
         with: r.with,
     });
-    let spans = merge_redactions(find_copies(text, values).into_iter().chain(across_lines).collect());
+    let spans = merge_redactions(
+        find_copies(text, values)
+            .into_iter()
+            .chain(across_lines)
+            .collect(),
+    );
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     for r in spans {
@@ -4280,7 +5056,11 @@ fn clipped_line(
     let chars: Vec<char> = text.chars().collect();
     let room = width.saturating_sub(GUTTER_WIDTH).max(1);
     let columns = |r: &[char]| r.iter().map(|&c| char_width(c)).sum::<usize>();
-    let base = if target { fg(theme::TEXT) } else { fg(theme::DIM) };
+    let base = if target {
+        fg(theme::TEXT)
+    } else {
+        fg(theme::DIM)
+    };
 
     let mut from = 0;
     if let Some(&(s, e)) = marks.first() {
@@ -4338,7 +5118,11 @@ fn clipped_line(
 fn context_lines(app: &TuiApp, idx: usize, height: usize, width: usize) -> Vec<Line<'static>> {
     let f = &app.report.findings[idx];
     let whole_file = is_whole_file_secret(f);
-    let shown_value = if app.show_unredacted { &f.raw_secret } else { &f.redacted_secret };
+    let shown_value = if app.show_unredacted {
+        &f.raw_secret
+    } else {
+        &f.redacted_secret
+    };
     let target_line = |number: Option<usize>, raw: &str| {
         let column = if app.show_unredacted { f.column } else { 0 };
         let mark = locate_value(raw, column, shown_value);
@@ -4378,13 +5162,21 @@ fn context_lines(app: &TuiApp, idx: usize, height: usize, width: usize) -> Vec<L
             }
             return lines;
         }
-        let preview = if app.show_unredacted { &f.raw_preview } else { &f.line_preview };
+        let preview = if app.show_unredacted {
+            &f.raw_preview
+        } else {
+            &f.line_preview
+        };
         return vec![target_line(Some(f.line), preview)];
     };
 
     let target = f.line.saturating_sub(1);
     // What a whole-file finding stands for follows its header.
-    let above = if whole_file { 1.min(height / 4) } else { height / 2 };
+    let above = if whole_file {
+        1.min(height / 4)
+    } else {
+        height / 2
+    };
     let start = target.saturating_sub(above);
 
     // Work on the visible lines plus a margin, not the whole file: hiding values in a
@@ -4431,7 +5223,11 @@ fn view_rows(app: &TuiApp, idx: usize, width: usize) -> (Vec<ViewRow>, usize) {
     let f = &app.report.findings[idx];
     let shown = app.show_unredacted;
     let target = f.line.saturating_sub(1);
-    let value = if shown { &f.raw_secret } else { &f.redacted_secret };
+    let value = if shown {
+        &f.raw_secret
+    } else {
+        &f.redacted_secret
+    };
 
     struct SourceLine {
         number: Option<usize>,
@@ -4447,7 +5243,8 @@ fn view_rows(app: &TuiApp, idx: usize, width: usize) -> (Vec<ViewRow>, usize) {
         target: false,
     };
     let mut lines: Vec<SourceLine> = Vec::new();
-    let hidden_file = !shown && (is_whole_file_secret(f) || app.has_sensitive_file_finding(&f.path));
+    let hidden_file =
+        !shown && (is_whole_file_secret(f) || app.has_sensitive_file_finding(&f.path));
     if hidden_file {
         lines.push(SourceLine {
             number: Some(f.line),
@@ -4490,7 +5287,11 @@ fn view_rows(app: &TuiApp, idx: usize, width: usize) -> (Vec<ViewRow>, usize) {
                 .flatten()
                 .take(200)
                 .filter_map(|o| {
-                    let (v, col) = if shown { (&o.raw_secret, o.column) } else { (&o.redacted_secret, 0) };
+                    let (v, col) = if shown {
+                        (&o.raw_secret, o.column)
+                    } else {
+                        (&o.redacted_secret, 0)
+                    };
                     locate_value(raw, col, v)
                 })
                 .collect();
@@ -4505,7 +5306,11 @@ fn view_rows(app: &TuiApp, idx: usize, width: usize) -> (Vec<ViewRow>, usize) {
     } else if let Some(block) = f.raw_content.as_deref().filter(|_| shown) {
         lines.extend(block.lines().map(plain));
     } else {
-        let preview = if shown { &f.raw_preview } else { &f.line_preview };
+        let preview = if shown {
+            &f.raw_preview
+        } else {
+            &f.line_preview
+        };
         lines.push(SourceLine {
             number: Some(f.line),
             raw: preview.clone(),
@@ -4562,15 +5367,22 @@ fn draw_view(frame: &mut Frame, app: &mut TuiApp) {
         ])
         .split(area);
     let height = rows[1].height as usize;
-    let width = (area.width as usize).saturating_sub(GUTTER_WIDTH + 1).max(1);
+    let width = (area.width as usize)
+        .saturating_sub(GUTTER_WIDTH + 1)
+        .max(1);
 
-    let stale = !app.view.as_ref().is_some_and(|v| {
-        v.idx == idx && v.width == area.width && v.shown == app.show_unredacted
-    });
+    let stale = !app
+        .view
+        .as_ref()
+        .is_some_and(|v| v.idx == idx && v.width == area.width && v.shown == app.show_unredacted);
     if stale {
         let (view_rows, target) = view_rows(app, idx, width);
         // The header of a whole-file finding at the top, anything else with context.
-        let lead = if is_whole_file_secret(&app.report.findings[idx]) { 1 } else { height / 3 };
+        let lead = if is_whole_file_secret(&app.report.findings[idx]) {
+            1
+        } else {
+            height / 3
+        };
         app.view = Some(View {
             idx,
             width: area.width,
@@ -4614,7 +5426,11 @@ fn draw_view(frame: &mut Frame, app: &mut TuiApp) {
             .skip(v.top)
             .take(height)
             .map(|r| {
-                let base = if r.target { fg(theme::TEXT) } else { fg(theme::DIM) };
+                let base = if r.target {
+                    fg(theme::TEXT)
+                } else {
+                    fg(theme::DIM)
+                };
                 let chars: Vec<char> = r.text.chars().collect();
                 let mut spans = vec![gutter(r.number, r.target)];
                 spans.extend(mark_spans(&chars, &r.marks, base));
@@ -4648,7 +5464,10 @@ fn draw_view(frame: &mut Frame, app: &mut TuiApp) {
         };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(1), Constraint::Length(position.len() as u16)])
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(position.len() as u16),
+            ])
             .split(rows[2]);
         frame.render_widget(Paragraph::new(footer), cols[0]);
         frame.render_widget(
@@ -4758,7 +5577,11 @@ fn draw_confirm_redact(frame: &mut Frame, app: &TuiApp) {
         Line::from(vec![
             Span::styled(
                 left_truncate(
-                    if app.show_unredacted { &f.raw_secret } else { &f.redacted_secret },
+                    if app.show_unredacted {
+                        &f.raw_secret
+                    } else {
+                        &f.redacted_secret
+                    },
                     30,
                 ),
                 fg(theme::VALUE),
@@ -4808,7 +5631,9 @@ fn draw_unscanned(frame: &mut Frame, app: &mut TuiApp) {
             let path = left_truncate(&u.path, path_w);
             let reason = right_truncate(&u.reason, reason_w.max(6));
             let gap = inner_w
-                .saturating_sub(UnicodeWidthStr::width(path.as_str()) + UnicodeWidthStr::width(reason.as_str()))
+                .saturating_sub(
+                    UnicodeWidthStr::width(path.as_str()) + UnicodeWidthStr::width(reason.as_str()),
+                )
                 .max(2);
             Line::from(vec![
                 Span::styled(path, fg(theme::TEXT)),
@@ -4834,6 +5659,8 @@ fn draw_unscanned(frame: &mut Frame, app: &mut TuiApp) {
     lines.push(Line::from(vec![
         Span::styled("j/k", bold(theme::DIM)),
         Span::styled(" scroll   ", fg(theme::FAINT)),
+        Span::styled("m", bold(theme::DIM)),
+        Span::styled(" menu   ", fg(theme::FAINT)),
         Span::styled("esc", bold(theme::DIM)),
         Span::styled(" close", fg(theme::FAINT)),
         Span::styled(pos_hint, fg(theme::FAINT)),
@@ -4854,6 +5681,38 @@ fn draw_confirm_bulk_ignore(frame: &mut Frame, app: &TuiApp) {
             Span::styled("y", bold(theme::ACCENT)),
             Span::styled(" ignore all   ", fg(theme::DIM)),
             Span::styled("any key", bold(theme::DIM)),
+            Span::styled(" cancel", fg(theme::DIM)),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_confirm_exfil(frame: &mut Frame, app: &TuiApp) {
+    let target = app.root_path.display().to_string();
+    let output = app.project_dir().join("keyhound-exfil");
+    let inner = modal(frame, 76, 10, theme::ACCENT, "red-team collection");
+    let lines = vec![
+        Line::from(Span::styled(
+            "stage credential files into a hash-manifested bundle?",
+            fg(theme::TEXT),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("from  ", bold(theme::DIM)),
+            Span::styled(left_truncate(&target, 60), fg(theme::VALUE)),
+        ]),
+        Line::from(vec![
+            Span::styled("into  ", bold(theme::DIM)),
+            Span::styled(
+                left_truncate(&output.display().to_string(), 60),
+                fg(theme::VALUE),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("enter", bold(theme::ACCENT)),
+            Span::styled(" collect   ", fg(theme::DIM)),
+            Span::styled("esc", bold(theme::DIM)),
             Span::styled(" cancel", fg(theme::DIM)),
         ]),
     ];
@@ -4890,7 +5749,13 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
     let area = frame.area();
     let modal_w = 88u16.min(area.width.saturating_sub(2).max(28));
     let modal_h = 34u16.min(area.height.saturating_sub(2).max(12));
-    let inner = modal(frame, modal_w, modal_h, theme::ACCENT, "keyhound · help & workflows");
+    let inner = modal(
+        frame,
+        modal_w,
+        modal_h,
+        theme::ACCENT,
+        "keyhound · help & workflows",
+    );
     let w = inner.width as usize;
 
     let mut content: Vec<Line<'static>> = Vec::new();
@@ -4927,7 +5792,10 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
 
     // Highlighted legitbiz[research] site callout
     content.push(Line::from(vec![
-        Span::styled(" ◈ legitbiz[research] ", bold(theme::ACCENT).bg(theme::SELECTED)),
+        Span::styled(
+            " ◈ legitbiz[research] ",
+            bold(theme::ACCENT).bg(theme::SELECTED),
+        ),
         Span::styled("  ▸  ", bold(theme::ACCENT)),
         Span::styled(PROMO_URL, bold(theme::VALUE)),
     ]));
@@ -4984,7 +5852,10 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
         ]));
         content.push(Line::from(vec![
             Span::raw("     "),
-            Span::styled(right_truncate(cmd, w.saturating_sub(5).max(12)), fg(theme::VALUE)),
+            Span::styled(
+                right_truncate(cmd, w.saturating_sub(5).max(12)),
+                fg(theme::VALUE),
+            ),
         ]));
     }
     content.push(Line::from(""));
@@ -4994,16 +5865,45 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
     let key_row = |k: &'static str, d: &'static str, width: usize| -> Line<'static> {
         Line::from(vec![
             Span::styled(format!("  {k:<16}"), bold(theme::TEXT)),
-            Span::styled(right_truncate(d, width.saturating_sub(18).max(10)), fg(theme::DIM)),
+            Span::styled(
+                right_truncate(d, width.saturating_sub(18).max(10)),
+                fg(theme::DIM),
+            ),
         ])
     };
     for (k, d) in [
-        ("1–7 / enter", "run menu action (7 opens this help & workflow guide)"),
-        ("d / 2", "open high-value directory picker (~/.ssh, ~/.config, /etc…)"),
-        ("space / a", "toggle individual or all high-value dirs for parallel scan"),
+        (
+            "1–7 / enter",
+            "run menu action (7 opens this help & workflow guide)",
+        ),
+        (
+            "d / 2",
+            "open high-value directory picker (~/.ssh, ~/.config, /etc…)",
+        ),
+        (
+            "space / a",
+            "toggle individual or all high-value dirs for parallel scan",
+        ),
         ("t", "change target path (supports ~ expansion)"),
-        ("p a e h u", "toggle PII / archives / email / ignored / masked"),
+        (
+            "p a e h u",
+            "toggle PII / archives / email / ignored / masked",
+        ),
+        ("6", "settings: configuration and rules"),
         ("esc", "return from targets picker or resume active triage"),
+    ] {
+        content.push(key_row(k, d, w));
+    }
+    content.push(Line::from(""));
+
+    content.push(section("SETTINGS · CONFIGURATION", w));
+    for (k, d) in [
+        ("r", "browse detection rules"),
+        ("t", "change target path"),
+        ("C", "toggle send-to-host folder / terminal clipboard"),
+        ("L", "collect red-team exfil bundle"),
+        ("R", "reload rules & config from disk"),
+        ("m esc", "back to launch menu"),
     ] {
         content.push(key_row(k, d, w));
     }
@@ -5014,9 +5914,15 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
         ("enter", "full-screen view (n/p step findings, esc back)"),
         ("j k  ↑ ↓  g G", "move / jump to top or bottom (d/b page)"),
         ("/", "search path, rule, value, or commit metadata"),
-        ("f  c  o  S", "cycle severity / category / status / sort order"),
+        (
+            "f  c  o  S",
+            "cycle severity / category / status / sort order",
+        ),
         ("u  U", "hide or show values / inspect unscanned files"),
-        ("m  R", "return to launch menu / rescan keeping triage"),
+        (
+            "m  R",
+            "main menu (triage, view, rules, unscanned, help) / rescan",
+        ),
     ] {
         content.push(key_row(k, d, w));
     }
@@ -5025,8 +5931,15 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
     content.push(section("TRIAGE · ACTIONS", w));
     for (k, d) in [
         ("i  I  z", "ignore & advance / bulk ignore view / undo last"),
-        ("r  v", "redact inline value on disk / open in $EDITOR at line"),
+        (
+            "r  v",
+            "redact inline value on disk / open in $EDITOR at line",
+        ),
         ("y  Y", "copy path:line / displayed value to clipboard"),
+        (
+            "C",
+            "send the file to the host (handoff dir, else clipboard / iTerm2)",
+        ),
         ("s  e  q", "save baseline / export filtered JSON / quit"),
     ] {
         content.push(key_row(k, d, w));
@@ -5099,7 +6012,12 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
 
     if footer_area.height > 0 {
         let pos_hint = if total_lines > body_h {
-            format!("  {}-{} of {}", scroll + 1, (scroll + body_h).min(total_lines), total_lines)
+            format!(
+                "  {}-{} of {}",
+                scroll + 1,
+                (scroll + body_h).min(total_lines),
+                total_lines
+            )
         } else {
             String::new()
         };
@@ -5108,6 +6026,8 @@ fn draw_help(frame: &mut Frame, app: &mut TuiApp) {
             Span::styled(" scroll  ", fg(theme::FAINT)),
             Span::styled("space/b", bold(theme::ACCENT)),
             Span::styled(" page  ", fg(theme::FAINT)),
+            Span::styled("m", bold(theme::ACCENT)),
+            Span::styled(" menu  ", fg(theme::FAINT)),
             Span::styled("esc / ?", bold(theme::ACCENT)),
             Span::styled(" close", fg(theme::FAINT)),
             Span::styled(pos_hint, fg(theme::DIM)),
@@ -5128,1315 +6048,4 @@ fn centered_rect_abs(width: u16, height: u16, r: Rect) -> Rect {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::ScanStats;
-    use ratatui::backend::TestBackend;
-
-    fn finding(path: &str, line: usize, raw: &str, sev: Severity) -> Finding {
-        Finding {
-            rule_id: "github-pat".into(),
-            category: RuleCategory::Secret,
-            description: "GitHub Personal / OAuth / App Token".into(),
-            severity: sev,
-            path: path.into(),
-            line,
-            column: 3,
-            secret: crate::model::redact_secret(raw),
-            redacted_secret: crate::model::redact_secret(raw),
-            raw_secret: raw.into(),
-            signature_only: false,
-            line_preview: format!("t={}", crate::model::redact_secret(raw)),
-            raw_preview: format!("t={raw}"),
-            content: None,
-            raw_content: None,
-            entropy: 4.8,
-            fingerprint: "0123456789abcdef".into(),
-            commit: None,
-        }
-    }
-
-    fn render(app: &mut TuiApp, w: u16, h: u16) -> String {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw_ui(f, app)).unwrap();
-        let buf = term.backend().buffer().clone();
-        (0..h)
-            .map(|y| {
-                (0..w)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn test_source_pane_redacts_every_known_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = "ghp_AAAAbbbbCCCCddddEEEEffffGGGGhhhh1234"; // gitleaks:allow (test fixture)
-        let b = "ghp_ZZZZyyyyXXXXwwwwVVVVuuuuTTTTssss9876"; // gitleaks:allow (test fixture)
-        fs::write(dir.path().join("k.env"), format!("x=1\nt={a}\nu={b}\n")).unwrap();
-        let report = ScanReport {
-            stats: ScanStats::default(),
-            findings: vec![
-                finding("k.env", 2, a, Severity::Critical),
-                finding("k.env", 3, b, Severity::High),
-            ],
-        };
-        let mut app = TuiApp::new(report, dir.path().to_path_buf());
-        for (w, h) in [(140, 30), (80, 30)] {
-            let screen = render(&mut app, w, h);
-            assert!(
-                !screen.contains(a) && !screen.contains(b),
-                "leak at {w}x{h}:\n{screen}"
-            );
-            assert!(screen.contains("keyhound"));
-        }
-        app.show_unredacted = true;
-        assert!(render(&mut app, 140, 30).contains(b));
-    }
-
-    #[test]
-    fn test_source_pane_hides_multiline_seed_phrase_and_sensitive_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let seed = "legal winner thank year wave sausage worth useful legal winner thank yellow";
-        fs::write(dir.path().join("seed.txt"), format!("note\n{}\nend\n", seed.replace(' ', "\n")))
-            .unwrap();
-        let mut f = finding("seed.txt", 2, seed, Severity::Critical);
-        f.rule_id = "crypto-seed-phrase".into();
-        f.category = RuleCategory::Financial;
-        f.redacted_secret = "legal **** yellow".into();
-        f.secret = "legal **** yellow".into();
-        f.line_preview = "note legal **** yellow end".into();
-
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![f],
-            },
-            dir.path().to_path_buf(),
-        );
-        let screen = render(&mut app, 140, 30);
-        for leaked_word in ["winner", "sausage", "useful"] {
-            assert!(!screen.contains(leaked_word), "seed word leaked:\n{screen}");
-        }
-
-        // Password export file must NOT dump plaintext rows into the source pane.
-        let csv_body = "name,url,username,password\nbank,https://b.test,alice,SuperSecretRowPw99\n";
-        fs::write(dir.path().join("pw.csv"), csv_body).unwrap();
-        let mut csv_f = finding("pw.csv", 1, "name,url,username,password", Severity::Critical);
-        csv_f.rule_id = "password-export-csv".into();
-        csv_f.signature_only = true;
-        csv_f.redacted_secret = "name,url,username,password".into();
-        csv_f.secret = "name,url,username,password".into();
-        csv_f.line_preview = "name,url,username,password".into();
-
-        let mut csv_app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![csv_f],
-            },
-            dir.path().to_path_buf(),
-        );
-        let csv_screen = render(&mut csv_app, 140, 30);
-        assert!(
-            !csv_screen.contains("SuperSecretRowPw99"),
-            "password export leaked in TUI:\n{csv_screen}"
-        );
-        // In-place line redaction on whole-file secret must be refused.
-        assert!(csv_app.redact_selected_in_place().is_err());
-        assert_eq!(fs::read_to_string(dir.path().join("pw.csv")).unwrap(), csv_body);
-    }
-
-    #[test]
-    fn test_unignore_and_unsaved_quit_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = "ghp_AAAAbbbbCCCCddddEEEEffffGGGGhhhh1234"; // gitleaks:allow (test fixture)
-        let mut f = finding("k.env", 1, a, Severity::Critical);
-        f.fingerprint = "fp_aaa".into();
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![f],
-            },
-            dir.path().to_path_buf(),
-        );
-        let bl = dir.path().join("keyhound-baseline.json");
-        app.baseline_path = bl.clone();
-
-        // Ignore -> unsaved_baseline = true -> q opens ConfirmQuit instead of quitting.
-        app.handle_key_event(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert!(app.unsaved_baseline);
-        assert_eq!(
-            app.handle_key_event(KeyCode::Char('q'), KeyModifiers::NONE),
-            KeyAction::Continue
-        );
-        assert_eq!(app.mode, InputMode::ConfirmQuit);
-        // Cancel quit, save baseline -> total 1.
-        app.handle_key_event(KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(app.mode, InputMode::Normal);
-        app.handle_key_event(KeyCode::Char('s'), KeyModifiers::NONE);
-        assert!(!app.unsaved_baseline);
-        let saved = Baseline::from_report_json(&fs::read_to_string(&bl).unwrap()).unwrap();
-        assert!(saved.contains("fp_aaa"));
-
-        // Unignore -> save again -> fp_aaa must be removed from baseline file!
-        app.handle_key_event(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert!(app.unsaved_baseline);
-        app.handle_key_event(KeyCode::Char('s'), KeyModifiers::NONE);
-        assert!(!app.unsaved_baseline);
-        let saved2 = Baseline::from_report_json(&fs::read_to_string(&bl).unwrap()).unwrap();
-        assert!(!saved2.contains("fp_aaa"));
-        assert!(saved2.fingerprints.is_empty());
-
-        // Now q quits immediately.
-        assert_eq!(
-            app.handle_key_event(KeyCode::Char('q'), KeyModifiers::NONE),
-            KeyAction::Quit
-        );
-    }
-
-    fn two_findings(dir: &Path) -> TuiApp {
-        let a = format!("{}{}", "ghp_", "AAAAbbbbCCCCddddEEEEffffGGGGhhhh1234");
-        let b = format!("{}{}", "ghp_", "ZZZZyyyyXXXXwwwwVVVVuuuuTTTTssss9876");
-        let mut f1 = finding("k.env", 1, &a, Severity::Critical);
-        f1.fingerprint = "fp_a".into();
-        let mut f2 = finding("k.env", 2, &b, Severity::Critical);
-        f2.fingerprint = "fp_b".into();
-        TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![f1, f2],
-            },
-            dir.to_path_buf(),
-        )
-    }
-
-    #[test]
-    fn test_ctrl_c_does_not_silently_discard_triage() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        let ctrl_c = |app: &mut TuiApp| app.handle_key_event(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(ctrl_c(&mut app), KeyAction::Quit, "nothing to lose: quit at once");
-        app.handle_key_event(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert_eq!(ctrl_c(&mut app), KeyAction::Continue);
-        assert_eq!(app.mode, InputMode::ConfirmQuit);
-        assert_eq!(ctrl_c(&mut app), KeyAction::Quit, "insisting quits");
-    }
-
-    #[test]
-    fn test_ignore_advances_to_the_next_open_finding() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        app.handle_key_event(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert_eq!(app.selected_finding_index(), Some(1));
-        app.handle_key_event(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert_eq!(app.selected_finding_index(), Some(1), "stays on the last one");
-        assert!(app.statuses.iter().all(|s| *s == TriageStatus::Ignored));
-        // Unignoring does not move.
-        app.handle_key_event(KeyCode::Char('k'), KeyModifiers::NONE);
-        app.handle_key_event(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert_eq!(app.selected_finding_index(), Some(0));
-        assert_eq!(app.statuses, [TriageStatus::Open, TriageStatus::Ignored]);
-    }
-
-    #[test]
-    fn test_export_never_overwrites_the_active_baseline() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        let bl = dir.path().join(DEFAULT_EXPORT_FILE);
-        fs::write(&bl, "{\"fingerprints\":[\"x\"]}").unwrap();
-        app.baseline_path = bl.clone();
-        app.handle_key_event(KeyCode::Char('e'), KeyModifiers::NONE);
-        assert_eq!(fs::read_to_string(&bl).unwrap(), "{\"fingerprints\":[\"x\"]}");
-        assert!(app.status_message.contains("baseline"), "{}", app.status_message);
-    }
-
-    #[test]
-    fn test_source_pane_redacts_values_containing_tabs_and_newlines() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("k.txt"), "key\tALPHA\tBRAVO\nhead CHARLIE\n  DELTA tail\n").unwrap();
-        let mut tabbed = finding("k.txt", 1, "ALPHA\tBRAVO", Severity::High);
-        tabbed.rule_id = "custom-a".into();
-        let mut multi = finding("k.txt", 2, "CHARLIE DELTA", Severity::High);
-        multi.rule_id = "custom-b".into();
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![tabbed, multi],
-            },
-            dir.path().to_path_buf(),
-        );
-        let screen = render(&mut app, 140, 30);
-        for leak in ["BRAVO", "CHARLIE", "DELTA"] {
-            assert!(!screen.contains(leak), "{leak} leaked:\n{screen}");
-        }
-        assert!(screen.contains("tail"), "{screen}");
-    }
-
-    #[test]
-    fn test_source_pane_stays_responsive_with_thousands_of_spaced_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let n = 6000;
-        let value = |i: usize| format!("{:04} {:04} {:04} 0366", 4000 + i % 999, i, 9999 - i);
-        let body: String = (0..n)
-            .map(|i| format!("card {} {}\n", value(i), "x".repeat(150)))
-            .collect();
-        fs::write(dir.path().join("c.csv"), body).unwrap();
-        let findings = (0..n)
-            .map(|i| finding("c.csv", i + 1, &value(i), Severity::High))
-            .collect();
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings,
-            },
-            dir.path().to_path_buf(),
-        );
-        app.list_state.select(Some(3000));
-        let t = std::time::Instant::now();
-        let screen = render(&mut app, 140, 30);
-        assert!(t.elapsed().as_secs_f64() < 2.0, "redraw took {:?}", t.elapsed());
-        assert!(!screen.contains(&value(3000)), "{screen}");
-    }
-
-    #[test]
-    fn test_plaintext_view_shows_every_value_and_u_hides_them() {
-        // A git finding: no file on disk, so the pane falls back to the preview.
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        let (a, b) = (
-            app.report.findings[0].raw_secret.clone(),
-            app.report.findings[1].raw_secret.clone(),
-        );
-        app.report.findings[0].line_preview = "x=ghp_****1234 y=ghp_****9876".into();
-        app.report.findings[0].raw_preview = format!("x={a} y={b}");
-        app.report.findings[0].commit = Some(CommitInfo {
-            sha: "abcdef0123456789".into(),
-            author: "dev".into(),
-            date: "2025-01-02T03:04:05Z".into(),
-            subject: "s".into(),
-            ..Default::default()
-        });
-        app.show_unredacted = true;
-        let screen = render(&mut app, 200, 30);
-        assert!(screen.contains(&a) && screen.contains(&b), "{screen}");
-        app.handle_key_event(KeyCode::Char('u'), KeyModifiers::NONE);
-        let screen = render(&mut app, 200, 30);
-        assert!(!screen.contains(&a) && !screen.contains(&b), "{screen}");
-    }
-
-    #[test]
-    fn test_long_values_wrap_instead_of_being_cut_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        let long: String = (0..300).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
-        app.report.findings[0].raw_secret = format!("{long}THE_END");
-        app.show_unredacted = true;
-        for (w, h) in [(140, 30), (80, 30)] {
-            let screen = render(&mut app, w, h);
-            assert!(screen.contains("THE_END"), "{w}x{h}\n{screen}");
-        }
-    }
-
-    #[test]
-    fn test_export_matches_what_is_on_screen() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        let a = app.report.findings[0].raw_secret.clone();
-        app.report.findings[0].raw_preview = format!("t={a}");
-        let out = dir.path().join("o.json");
-        app.export_filtered_json(&out).unwrap();
-        assert!(!fs::read_to_string(&out).unwrap().contains(&a));
-        app.show_unredacted = true;
-        app.export_filtered_json(&out).unwrap();
-        let raw = fs::read_to_string(&out).unwrap();
-        assert_eq!(raw.matches(a.as_str()).count(), 2, "secret and preview: {raw}");
-    }
-
-    fn app_with(dir: &Path, findings: Vec<Finding>) -> TuiApp {
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings,
-            },
-            dir.to_path_buf(),
-        );
-        app.show_unredacted = true;
-        app
-    }
-
-    fn key(app: &mut TuiApp, code: KeyCode) -> KeyAction {
-        app.handle_key_event(code, KeyModifiers::NONE)
-    }
-
-    fn type_text(app: &mut TuiApp, s: &str) {
-        for c in s.chars() {
-            key(app, KeyCode::Char(c));
-        }
-    }
-
-    /// A private key on disk whose body is `lines` numbered lines.
-    fn key_file(dir: &Path, lines: usize) -> Finding {
-        let body: String = (0..lines).map(|i| format!("keybody{i:04}\n")).collect();
-        let text = format!("-----BEGIN RSA {0} KEY-----\n{body}-----END RSA {0} KEY-----\n", "PRIVATE");
-        fs::write(dir.join("id_rsa"), &text).unwrap();
-        let mut f = finding("id_rsa", 1, text.lines().next().unwrap(), Severity::Critical);
-        f.rule_id = "private-key-pem".into();
-        f.signature_only = true;
-        f.redacted_secret = f.raw_secret.clone();
-        f.line_preview = f.raw_secret.clone();
-        f.raw_preview = f.raw_secret.clone();
-        f.raw_content = Some(text.trim_end().to_string());
-        f
-    }
-
-    #[test]
-    fn test_untrusted_text_never_reaches_the_terminal_as_control_codes() {
-        let dir = tempfile::tempdir().unwrap();
-        let evil = "\u{1b}]0;PWNED\u{7}\u{1b}[31m\u{9b}2J\r\u{202e}x";
-        fs::write(dir.path().join("f"), format!("a {evil}\nt=SECRETVALUE {evil}\n")).unwrap();
-        let mut on_disk = finding("f", 2, "SECRETVALUE", Severity::High);
-        on_disk.description = evil.into();
-        on_disk.rule_id = format!("rule{evil}");
-        let mut in_git = finding(&format!("p{evil}"), 1, &format!("S{evil}"), Severity::High);
-        in_git.raw_preview = format!("k={evil}");
-        in_git.line_preview = in_git.raw_preview.clone();
-        in_git.raw_content = Some(format!("line1 {evil}\nline2 {evil}"));
-        in_git.commit = Some(CommitInfo {
-            sha: "abcdef0123456789".into(),
-            author: evil.into(),
-            date: evil.into(),
-            subject: evil.into(),
-            raw_subject: evil.into(),
-            safe_subject: evil.into(),
-        });
-        let mut app = app_with(dir.path(), vec![on_disk, in_git]);
-        app.root_path = dir.path().join(".");
-        app.search_query = String::new();
-        for pos in [0, 1] {
-            for keys in [vec![], vec![KeyCode::Enter], vec![KeyCode::Char('u')], vec![KeyCode::Char('r')], vec![KeyCode::Char('?')]] {
-                app.list_state.select(Some(pos));
-                for k in keys {
-                    key(&mut app, k);
-                }
-                app.status_message = format!("status {evil}");
-                for (w, h) in [(140, 30), (80, 24)] {
-                    let screen = render(&mut app, w, h);
-                    let bad = screen.chars().find(|&c| c != '\n' && crate::output::is_terminal_control(c));
-                    assert_eq!(bad, None, "{screen:?}");
-                }
-                key(&mut app, KeyCode::Esc);
-                app.mode = InputMode::Normal;
-                app.show_unredacted = true;
-            }
-        }
-    }
-
-    #[test]
-    fn test_findings_are_visible_on_an_80x24_terminal() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(dir.path(), vec![key_file(dir.path(), 3)]);
-        let screen = render(&mut app, 80, 24);
-        for want in ["BEGIN RSA", "keybody0000", "keybody0002", "quit"] {
-            assert!(screen.contains(want), "{want} missing:\n{screen}");
-        }
-        fs::write(dir.path().join("k.env"), "first\nt=SECRETVALUE\nlast\n").unwrap();
-        let mut app = app_with(dir.path(), vec![finding("k.env", 2, "SECRETVALUE", Severity::High)]);
-        let screen = render(&mut app, 80, 24);
-        for want in ["t=SECRETVALUE", "first", "last"] {
-            assert!(screen.contains(want), "{want} missing:\n{screen}");
-        }
-    }
-
-    #[test]
-    fn test_whole_file_content_without_a_file_on_disk_is_shown() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut f = key_file(dir.path(), 3);
-        f.path = "b.zip::id_rsa".into();
-        let mut app = app_with(dir.path(), vec![f]);
-        for (w, h) in [(140, 30), (80, 24)] {
-            let screen = render(&mut app, w, h);
-            assert!(screen.contains("keybody0000") && screen.contains("keybody0002"), "{screen}");
-        }
-        app.show_unredacted = false;
-        assert!(!render(&mut app, 140, 30).contains("keybody"));
-    }
-
-    #[test]
-    fn test_source_pane_scrolls_sideways_to_the_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let line = format!("x={} t=SECRETVALUE {}", "a".repeat(300), "b".repeat(300));
-        fs::write(dir.path().join("f"), format!("{line}\n")).unwrap();
-        let mut f = finding("f", 1, "SECRETVALUE", Severity::High);
-        f.column = line.find("SECRETVALUE").unwrap() + 1;
-        let mut app = app_with(dir.path(), vec![f]);
-        let screen = render(&mut app, 140, 30);
-        assert!(screen.contains("t=SECRETVALUE b"), "{screen}");
-    }
-
-    #[test]
-    fn test_search_finds_what_is_on_screen() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        app.report.findings[0].raw_content = Some("rows\nhunter2pass".into());
-        let mut search = |shown: bool, q: &str| {
-            app.show_unredacted = shown;
-            app.search_query = q.into();
-            app.recompute_filter();
-            app.filtered_indices.clone()
-        };
-        assert_eq!(search(true, "AAAAbbbbCCCC"), [0]);
-        assert_eq!(search(true, "hunter2"), [0]);
-        assert_eq!(search(false, "AAAAbbbbCCCC"), [0usize; 0]);
-        assert_eq!(search(false, "hunter2"), [0usize; 0]);
-    }
-
-    #[test]
-    fn test_hiding_values_reapplies_the_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        app.show_unredacted = true;
-        key(&mut app, KeyCode::Char('/'));
-        type_text(&mut app, "AAAAbbbb");
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(app.filtered_indices, [0]);
-        key(&mut app, KeyCode::Char('u'));
-        assert!(app.filtered_indices.is_empty());
-    }
-
-    #[test]
-    fn test_modified_keys_do_not_trigger_plain_actions() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        app.baseline_path = dir.path().join("bl.json");
-        for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
-            for c in ['e', 's', 'r', 'i', 'I', 'q', 'v', 'R', 'S', 'o', 'f', 'c', '/', '?'] {
-                if m == KeyModifiers::CONTROL && c == 'c' {
-                    continue;
-                }
-                assert_eq!(app.handle_key_event(KeyCode::Char(c), m), KeyAction::Continue, "{m:?} {c}");
-            }
-        }
-        assert_eq!(app.mode, InputMode::Normal);
-        assert!(!app.unsaved_baseline && app.severity_filter.is_none() && app.category_filter.is_none());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "nothing written");
-        // Paging chords still work.
-        app.handle_key_event(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(app.selected_finding_index(), Some(1));
-        app.handle_key_event(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(app.selected_finding_index(), Some(0));
-    }
-
-    #[test]
-    fn test_enter_opens_the_whole_thing_scrollable() {
-        let dir = tempfile::tempdir().unwrap();
-        for on_disk in [true, false] {
-            let mut f = key_file(dir.path(), 200);
-            if !on_disk {
-                f.path = "b.zip::id_rsa".into();
-            }
-            let mut app = app_with(dir.path(), vec![f, finding("other", 1, "SECRETVALUE", Severity::Low)]);
-            let before = render(&mut app, 100, 24);
-            assert!(!before.contains("keybody0060"));
-            key(&mut app, KeyCode::Enter);
-            let top = render(&mut app, 100, 24);
-            assert!(top.contains("BEGIN RSA") && top.contains("keybody0000") && !top.contains("SECRETVALUE"), "{top}");
-            key(&mut app, KeyCode::Char('G'));
-            let end = render(&mut app, 100, 24);
-            assert!(end.contains("END RSA") && end.contains("keybody0199"), "{end}");
-            key(&mut app, KeyCode::Char('g'));
-            key(&mut app, KeyCode::PageDown);
-            let page = render(&mut app, 100, 24);
-            assert!(!page.contains("keybody0000") && page.contains("keybody0025"), "{page}");
-            key(&mut app, KeyCode::Char('u'));
-            assert!(!render(&mut app, 100, 24).contains("keybody"), "u hides here too");
-            key(&mut app, KeyCode::Char('u'));
-            key(&mut app, KeyCode::Esc);
-            assert_eq!(app.mode, InputMode::Normal);
-            assert!(render(&mut app, 100, 24).contains("other"));
-        }
-    }
-
-    #[test]
-    fn test_view_steps_through_findings_and_wraps_long_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let long = format!("{}WIDE_END", "漢字".repeat(400));
-        fs::write(dir.path().join("a"), format!("v={long}\n")).unwrap();
-        fs::write(dir.path().join("b"), "t=SECONDVALUE\n").unwrap();
-        let mut app = app_with(
-            dir.path(),
-            vec![finding("a", 1, "漢字", Severity::High), finding("b", 1, "SECONDVALUE", Severity::High)],
-        );
-        key(&mut app, KeyCode::Enter);
-        for w in [60, 100] {
-            assert!(render(&mut app, w, 40).contains("WIDE_END"), "wide characters wrap at width {w}");
-        }
-        key(&mut app, KeyCode::Char('n'));
-        assert!(render(&mut app, 100, 24).contains("t=SECONDVALUE"));
-        assert_eq!(app.selected_finding_index(), Some(1));
-        key(&mut app, KeyCode::Char('p'));
-        assert_eq!(app.selected_finding_index(), Some(0));
-        key(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.statuses[0], TriageStatus::Ignored, "triage works from the view");
-        key(&mut app, KeyCode::Char('q'));
-        assert_eq!(app.mode, InputMode::Normal, "q closes the view, not the program");
-        render(&mut app, 5, 3);
-        key(&mut app, KeyCode::Enter);
-        render(&mut app, 5, 3);
-    }
-
-    #[test]
-    fn test_view_hides_every_known_value_when_asked() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = ("ALPHAVALUE01", "BRAVO VALUE02");
-        fs::write(dir.path().join("f"), format!("x={a}\ny=BRAVO\n   VALUE02\nz={a}\n")).unwrap();
-        let mut app = app_with(
-            dir.path(),
-            vec![finding("f", 1, a, Severity::High), finding("f", 2, b, Severity::High)],
-        );
-        key(&mut app, KeyCode::Enter);
-        assert!(render(&mut app, 100, 24).contains(a));
-        key(&mut app, KeyCode::Char('u'));
-        let screen = render(&mut app, 100, 24);
-        for leak in [a, "BRAVO", "VALUE02"] {
-            assert!(!screen.contains(leak), "{leak}:\n{screen}");
-        }
-        assert!(screen.contains("z="), "line structure is kept:\n{screen}");
-    }
-
-    #[test]
-    fn test_huge_files_are_not_loaded_for_the_source_pane() {
-        let t = std::time::Instant::now();
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("inbox.mbox");
-        fs::write(&p, "t=SECRETVALUE\n").unwrap();
-        fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(64 * 1024 * 1024 * 1024).unwrap();
-        let mut app = app_with(dir.path(), vec![finding("inbox.mbox", 1, "SECRETVALUE", Severity::High)]);
-        let screen = render(&mut app, 140, 30);
-        assert!(screen.contains("t=SECRETVALUE"), "{screen}");
-        key(&mut app, KeyCode::Enter);
-        assert!(render(&mut app, 140, 30).contains("t=SECRETVALUE"));
-        key(&mut app, KeyCode::Esc);
-        assert!(app.redact_selected_in_place().is_err(), "too large to rewrite in memory");
-        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
-    }
-
-    #[test]
-    fn test_drawing_stays_fast_with_many_findings() {
-        let dir = tempfile::tempdir().unwrap();
-        let findings = (0..60_000)
-            .map(|i| finding(&format!("dir{}/file{i}.env", i % 50), 1, "SECRETVALUE", Severity::High))
-            .collect();
-        let mut app = app_with(dir.path(), findings);
-        for pos in [0, 30_000, 59_999] {
-            app.list_state.select(Some(pos));
-            let t = std::time::Instant::now();
-            let screen = render(&mut app, 140, 40);
-            assert!(t.elapsed().as_secs_f64() < 0.5, "redraw took {:?}", t.elapsed());
-            let name = format!("file{pos}.env");
-            assert!(screen.contains(&name), "{name}:\n{screen}");
-        }
-        // Scrolling keeps the selection on screen in both directions.
-        for step in [25isize, -60, 7, -3] {
-            app.move_by(step);
-            let idx = app.selected_finding_index().unwrap();
-            assert!(render(&mut app, 140, 40).contains(&format!("file{idx}.env")));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_editor_command_may_contain_quoted_paths_and_flags() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("my ed");
-        fs::create_dir(&bin).unwrap();
-        let script = bin.join("vim");
-        fs::write(&script, format!("#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done > '{}'\n", dir.path().join("out").display())).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var("VISUAL", format!("'{}' -n", script.display()));
-        let target = dir.path().join("a b.env");
-        fs::write(&target, "x").unwrap();
-        open_in_editor(&target, 7).unwrap();
-        std::env::remove_var("VISUAL");
-        let got = fs::read_to_string(dir.path().join("out")).unwrap();
-        assert_eq!(got, format!("[-n]\n[+7]\n[{}]\n", target.display()));
-    }
-
-    #[test]
-    fn test_random_input_never_panics() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut seed = 42u64;
-        let mut next = |n: usize| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) as usize % n.max(1)
-        };
-        for round in 0..12 {
-            fs::write(dir.path().join("k.env"), format!("{}\nt=SECRET VALUE\té漢\n{}", "a\n".repeat(round * 9), "x".repeat(round * 700))).unwrap();
-            let mut findings = vec![key_file(dir.path(), round * 20)];
-            for i in 0..next(9) {
-                let raw = ["SECRET VALUE", "é漢", "", "a\tb", "x"][next(5)];
-                let mut f = finding(["k.env", "missing", "b.zip::x", "id_rsa"][next(4)], next(40), raw, [Severity::Low, Severity::Critical][next(2)]);
-                f.column = next(900);
-                f.fingerprint = format!("fp{}", next(4));
-                f.raw_content = [None, Some("multi\nline\té".to_string()), Some(String::new())][next(3)].clone();
-                if next(3) == 0 {
-                    f.commit = Some(CommitInfo {
-                        sha: "é".repeat(next(12)),
-                        date: "漢".repeat(next(12)),
-                        ..Default::default()
-                    });
-                }
-                f.line_preview = format!("p{i} {raw}");
-                findings.push(f);
-            }
-            let mut app = app_with(dir.path(), findings);
-            app.baseline_path = dir.path().join("bl.json");
-            for _ in 0..260 {
-                let code = match next(16) {
-                    0 => KeyCode::Enter,
-                    1 => KeyCode::Esc,
-                    2 => KeyCode::PageDown,
-                    3 => KeyCode::End,
-                    4 => KeyCode::Backspace,
-                    5 => KeyCode::Down,
-                    6 => KeyCode::Up,
-                    _ => KeyCode::Char(b"jkdbgGfcoS/uiIvrRse?qnpyYzU \x1b"[next(29)] as char),
-                };
-                let m = [KeyModifiers::NONE, KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT][next(4)];
-                if app.handle_key_event(code, m) == KeyAction::Rescan {
-                    let report = app.report.clone();
-                    app.replace_report(report);
-                }
-                let (w, h) = [(140, 40), (80, 24), (30, 9), (9, 4), (1, 1)][next(5)];
-                let screen = render(&mut app, w, h);
-                let bad = screen.chars().find(|&c| c != '\n' && is_terminal_control(c));
-                assert_eq!(bad, None);
-            }
-        }
-    }
-
-    #[test]
-    fn test_header_shows_unscanned_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        app.report.stats.unscanned = vec![crate::model::Unscanned {
-            path: "dump.sql".into(),
-            reason: "3.0 MB, over --max-file-size".into(),
-        }];
-        let screen = render(&mut app, 140, 30);
-        assert!(screen.contains("1 not scanned"), "{screen}");
-    }
-
-    #[test]
-    fn test_search_matches_commit_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        app.report.findings[1].commit = Some(CommitInfo {
-            sha: "abcdef0123456789".into(),
-            author: "Robin Dev".into(),
-            date: "2025-01-02T03:04:05Z".into(),
-            subject: "add deploy key".into(),
-            ..Default::default()
-        });
-        for q in ["robin", "deploy key", "abcdef01"] {
-            app.search_query = q.into();
-            app.recompute_filter();
-            assert_eq!(app.filtered_indices, [1], "{q}");
-        }
-    }
-
-    #[test]
-    fn test_renders_git_and_empty_states() {
-        let mut f = finding(
-            "a.env",
-            1,
-            "ghp_AAAAbbbbCCCCddddEEEEffffGGGGhhhh1234", // gitleaks:allow (test fixture)
-            Severity::Low,
-        );
-        f.commit = Some(CommitInfo {
-            sha: "abcdef0123456789".into(),
-            author: "dev".into(),
-            date: "2025-01-02T03:04:05Z".into(),
-            subject: "add key".into(),
-            ..Default::default()
-        });
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![f],
-            },
-            PathBuf::from("."),
-        );
-        let screen = render(&mut app, 120, 24);
-        assert!(
-            screen.contains("abcdef0123") && screen.contains("2025-01-02"),
-            "{screen}"
-        );
-
-        let mut empty = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![],
-            },
-            PathBuf::from("."),
-        );
-        assert!(render(&mut empty, 80, 20).contains("nothing to triage"));
-        // Tiny terminals must not panic.
-        render(&mut app, 10, 4);
-        empty.mode = InputMode::Help;
-        render(&mut empty, 20, 5);
-    }
-
-    #[test]
-    fn test_search_ctrl_w_handles_multibyte_utf8_whitespace() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = two_findings(dir.path());
-        key(&mut app, KeyCode::Char('/'));
-        type_text(&mut app, "foo\u{3000}bar");
-        app.handle_key_event(KeyCode::Char('w'), KeyModifiers::CONTROL);
-        assert_eq!(app.search_query, "foo\u{3000}");
-        app.handle_key_event(KeyCode::Char('w'), KeyModifiers::CONTROL);
-        assert_eq!(app.search_query, "");
-    }
-
-    #[test]
-    fn test_undo_unscanned_modal_copy_and_view_actions() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = format!("{}{}", "ghp_", "AAAAbbbbCCCCddddEEEEffffGGGGhhhh1234");
-        let b = format!("{}{}", "ghp_", "ZZZZyyyyXXXXwwwwVVVVuuuuTTTTssss9876");
-        fs::write(dir.path().join("k.env"), format!("a={a}\nb={b}\n")).unwrap();
-        let mut app = two_findings(dir.path());
-        app.show_unredacted = true;
-        app.report.stats.unscanned = vec![
-            crate::model::Unscanned {
-                path: "dump.sql".into(),
-                reason: "3.0 MB, over --max-file-size".into(),
-            },
-            crate::model::Unscanned {
-                path: "locked.zip::secret.env".into(),
-                reason: "password required".into(),
-            },
-        ];
-
-        // Ignore then undo restores status and unsaved_baseline.
-        assert!(!app.unsaved_baseline);
-        key(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.statuses[0], TriageStatus::Ignored);
-        assert!(app.unsaved_baseline);
-        key(&mut app, KeyCode::Char('z'));
-        assert_eq!(app.statuses[0], TriageStatus::Open);
-        assert!(!app.unsaved_baseline);
-        assert!(app.status_message.contains("undid"));
-
-        // Copy location and copy value (respects hidden/shown state).
-        assert_eq!(
-            key(&mut app, KeyCode::Char('y')),
-            KeyAction::Copy {
-                text: "k.env:1".into(),
-                what: "location",
-            }
-        );
-        assert_eq!(
-            key(&mut app, KeyCode::Char('Y')),
-            KeyAction::Copy {
-                text: a.clone(),
-                what: "value",
-            }
-        );
-        key(&mut app, KeyCode::Char('u'));
-        assert_eq!(
-            key(&mut app, KeyCode::Char('Y')),
-            KeyAction::Copy {
-                text: crate::model::redact_secret(&a),
-                what: "redacted value",
-            }
-        );
-
-        // Unscanned modal lists every unscanned path and closes cleanly.
-        key(&mut app, KeyCode::Char('U'));
-        assert_eq!(app.mode, InputMode::Unscanned);
-        let screen = render(&mut app, 100, 24);
-        assert!(screen.contains("not scanned (2)") && screen.contains("dump.sql") && screen.contains("locked.zip::secret.env"), "{screen}");
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(app.mode, InputMode::Normal);
-
-        // Full-screen View supports dynamic u label and in-place redact returning to View with refreshed content.
-        key(&mut app, KeyCode::Enter);
-        assert_eq!(app.mode, InputMode::View);
-        let view_hidden = render(&mut app, 120, 24);
-        assert!(view_hidden.contains("u show"), "{view_hidden}");
-        key(&mut app, KeyCode::Char('u'));
-        let view_shown = render(&mut app, 120, 24);
-        assert!(view_shown.contains("u hide") && view_shown.contains(&a), "{view_shown}");
-        key(&mut app, KeyCode::Char('r'));
-        assert_eq!(app.mode, InputMode::ConfirmRedact);
-        key(&mut app, KeyCode::Char('y'));
-        assert_eq!(app.mode, InputMode::View);
-        let after_redact = render(&mut app, 120, 24);
-        assert!(after_redact.contains("[REDACTED]") && !after_redact.contains(&a), "{after_redact}");
-    }
-
-    #[test]
-    fn test_launch_menu_promo_high_value_targets_and_progress_bar() {
-        let d1 = tempfile::tempdir().unwrap();
-        let d2 = tempfile::tempdir().unwrap();
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![],
-            },
-            PathBuf::from("."),
-        )
-        .with_menu(MenuScanRequest::default(), crate::rules::builtin_secret_rules(), true);
-        assert_eq!(app.mode, InputMode::Menu);
-
-        // Single-pane launch menu renders cleanly at both wide and 80x24, promoting research.legitbiz.xyz
-        // without the removed `[o] open in browser` shortcut.
-        for (w, h) in [(120, 32), (80, 24)] {
-            let screen = render(&mut app, w, h);
-            assert!(screen.contains("research.legitbiz.xyz"), "{w}x{h}:\n{screen}");
-            assert!(screen.contains("legitbiz[research]"), "{w}x{h}:\n{screen}");
-            assert!(screen.contains("Help & example workflows"), "{w}x{h}:\n{screen}");
-            assert!(!screen.contains("open in browser"), "{w}x{h}:\n{screen}");
-        }
-
-        // `o` no longer triggers browser open on the menu.
-        assert_eq!(key(&mut app, KeyCode::Char('o')), KeyAction::Continue);
-        assert_eq!(app.mode, InputMode::Menu);
-
-        // Menu item `7` and `?` both open the styled Help & Workflows screen with site link.
-        assert_eq!(key(&mut app, KeyCode::Char('7')), KeyAction::Continue);
-        assert_eq!(app.mode, InputMode::Help);
-        let help_screen = render(&mut app, 110, 36);
-        assert!(help_screen.contains("EXAMPLE WORKFLOWS"), "{help_screen}");
-        assert!(help_screen.contains("https://research.legitbiz.xyz"), "{help_screen}");
-        assert!(help_screen.contains("legitbiz[research]"), "{help_screen}");
-        // Help scrolls and closes cleanly back to Menu.
-        key(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.mode, InputMode::Help);
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(app.mode, InputMode::Menu);
-        key(&mut app, KeyCode::Char('?'));
-        assert_eq!(app.mode, InputMode::Help);
-        key(&mut app, KeyCode::Char('q'));
-        assert_eq!(app.mode, InputMode::Menu);
-
-        // Option toggles update menu_req.
-        assert!(app.menu_req.include_pii);
-        key(&mut app, KeyCode::Char('p'));
-        assert!(!app.menu_req.include_pii);
-        key(&mut app, KeyCode::Char('a'));
-        assert!(!app.menu_req.scan_archives);
-
-        // Selecting `2` opens the single-pane High-Value Directories picker for parallel multi-dir scans.
-        app.menu_presets = vec![
-            TargetPreset {
-                label: "~/.ssh".into(),
-                path: d1.path().to_path_buf(),
-                hint: "SSH keys",
-                exists: true,
-                selected: false,
-                force_include_ignored: true,
-            },
-            TargetPreset {
-                label: "/etc".into(),
-                path: d2.path().to_path_buf(),
-                hint: "system configs",
-                exists: true,
-                selected: false,
-                force_include_ignored: true,
-            },
-        ];
-        key(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.menu_focus, MenuFocus::Targets);
-        let targets_screen = render(&mut app, 120, 30);
-        assert!(targets_screen.contains("high-value directories"), "{targets_screen}");
-        assert!(targets_screen.contains("~/.ssh") && targets_screen.contains("/etc"), "{targets_screen}");
-        // `?` works from the targets picker too.
-        key(&mut app, KeyCode::Char('?'));
-        assert_eq!(app.mode, InputMode::Help);
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(app.mode, InputMode::Menu);
-        assert_eq!(app.menu_focus, MenuFocus::Targets);
-
-        key(&mut app, KeyCode::Char(' '));
-        key(&mut app, KeyCode::Down);
-        key(&mut app, KeyCode::Char(' '));
-        match key(&mut app, KeyCode::Enter) {
-            KeyAction::StartScan(req) => {
-                assert_eq!(req.mode, MenuScanMode::Files);
-                assert_eq!(req.paths, vec![d1.path().to_path_buf(), d2.path().to_path_buf()]);
-                assert!(req.include_ignored);
-            }
-            other => panic!("expected StartScan, got {other:?}"),
-        }
-
-        // Active scan view shows targets & live severity in first pane, progress & live results in second pane.
-        let p = ScanProgress::new();
-        p.files_scanned.store(42, Ordering::Relaxed);
-        p.bytes_scanned.store(128 * 1024, Ordering::Relaxed);
-        p.set_current("/etc/app.conf");
-        p.record_findings(&[finding(
-            "/etc/app.conf",
-            12,
-            "AKIAIOSFODNN7EXAMPLE",
-            Severity::Critical,
-        )]);
-        let ctx = ScanContext {
-            label: "2 targets in parallel".into(),
-            mode_label: "parallel filesystem",
-            targets: vec!["~/.ssh".into(), "/etc".into()],
-            options: vec!["pii", "archives", "email"],
-        };
-        let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
-        term.draw(|f| draw_scanning(f, &ctx, &p, Duration::from_millis(850), 7))
-            .unwrap();
-        let buf = term.backend().buffer().clone();
-        let scan_screen: String = (0..26)
-            .map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(scan_screen.contains("SCAN TARGETS") && scan_screen.contains("~/.ssh"), "{scan_screen}");
-        assert!(scan_screen.contains("PROGRESS") && scan_screen.contains("42 files"), "{scan_screen}");
-        assert!(scan_screen.contains("LIVE RESULTS (1)") && scan_screen.contains("github-pat"), "{scan_screen}");
-        assert!(scan_screen.contains("research.legitbiz.xyz"), "{scan_screen}");
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn test_presets_leave_out_opt_on_macos() {
-        // On macOS /opt is Homebrew (and the like): thousands of package files, not
-        // service configs.
-        assert!(!discover_target_presets().iter().any(|p| p.path == Path::new("/opt")));
-    }
-
-    #[test]
-    fn test_keyword_matches_are_never_redacted_in_place() {
-        // `-k password` matches the word, not the value: replacing it would mangle the
-        // file, leave the secret in place, and mark the finding resolved.
-        let dir = tempfile::tempdir().unwrap();
-        let body = "DB_PASSWORD=hunter2\n";
-        fs::write(dir.path().join("app.env"), body).unwrap();
-        let mut f = finding("app.env", 1, "PASSWORD", Severity::Low);
-        f.rule_id = "keyword-password".into();
-        f.description = "Keyword match: 'password' (case-insensitive)".into();
-        let mut app = app_with(dir.path(), vec![f]);
-        assert!(app.redact_selected_in_place().is_err());
-        assert_eq!(fs::read_to_string(dir.path().join("app.env")).unwrap(), body);
-        assert_eq!(app.statuses[0], TriageStatus::Open);
-        key(&mut app, KeyCode::Char('r'));
-        assert_ne!(app.mode, InputMode::ConfirmRedact, "{}", app.status_message);
-    }
-
-    #[test]
-    fn test_multi_target_scan_paths_resolve_from_the_working_directory() {
-        // `scan src tests -i` labels its root "2 targets"; its finding paths are relative
-        // to the working directory (the crate root under `cargo test`).
-        let app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![finding("Cargo.toml", 1, "SECRETVALUE", Severity::High)],
-            },
-            PathBuf::from("2 targets"),
-        )
-        .with_menu(
-            MenuScanRequest {
-                paths: vec!["src".into(), "tests".into()],
-                ..MenuScanRequest::default()
-            },
-            Vec::new(),
-            false,
-        );
-        let f = app.report.findings[0].clone();
-        assert_eq!(app.resolve_disk_path(&f), Some(PathBuf::from("Cargo.toml")));
-        assert_eq!(app.project_dir(), PathBuf::from("."));
-    }
-
-    #[test]
-    fn test_modals_handle_tiny_heights_and_clamp_scroll_on_render() {
-        let dir = tempfile::tempdir().unwrap();
-        let rules: Vec<RuleSpec> = crate::rules::RuleEngine::build(false, vec![])
-            .unwrap()
-            .rules
-            .into_iter()
-            .take(30)
-            .map(|r| r.spec)
-            .collect();
-        assert_eq!(rules.len(), 30);
-        let unscanned: Vec<crate::model::Unscanned> = (0..30)
-            .map(|i| crate::model::Unscanned {
-                path: format!("file-{i:02}.bin"),
-                reason: "too large".into(),
-            })
-            .collect();
-        let report = ScanReport {
-            stats: ScanStats {
-                unscanned,
-                ..ScanStats::default()
-            },
-            findings: vec![finding("a.env", 1, concat!("ghp_", "1234567890abcdef1234567890abcdef1234"), Severity::High)],
-        };
-        let mut app = TuiApp::new(report, dir.path().to_path_buf())
-            .with_menu(MenuScanRequest::default(), rules, false);
-
-        for mode in [InputMode::Rules, InputMode::Unscanned, InputMode::Help] {
-            app.mode = mode;
-            let _ = render(&mut app, 8, 4);
-            for h in 4..=12 {
-                let _ = render(&mut app, 40, h);
-            }
-        }
-
-        // Scroll clamps on render so a single `k` after `G` moves up immediately.
-        app.mode = InputMode::Rules;
-        key(&mut app, KeyCode::Char('G'));
-        let _ = render(&mut app, 80, 14);
-        let bottom = app.rules_scroll;
-        assert!(bottom > 0);
-        key(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.rules_scroll, bottom - 1);
-
-        app.mode = InputMode::Unscanned;
-        key(&mut app, KeyCode::Char('G'));
-        let _ = render(&mut app, 80, 14);
-        let bottom = app.unscanned_scroll;
-        assert!(bottom > 0);
-        key(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.unscanned_scroll, bottom - 1);
-
-        app.mode = InputMode::Help;
-        app.help_scroll = 0;
-        let screen = render(&mut app, 96, 36);
-        assert!(screen.contains("keyhound git --staged"), "{screen}");
-        assert!(screen.contains("keyhound git --all ."), "{screen}");
-        assert!(!screen.contains("keyhound scan --staged"), "{screen}");
-        assert!(!screen.contains("keyhound scan --git --all-refs"), "{screen}");
-        key(&mut app, KeyCode::Char('G'));
-        let _ = render(&mut app, 80, 14);
-        let bottom = app.help_scroll;
-        assert!(bottom > 0 && bottom < 1000);
-        key(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.help_scroll, bottom - 1);
-    }
-
-    #[test]
-    fn test_export_redacts_when_masked_and_sets_0600_when_unredacted() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
-        let mut f = finding("a.env", 1, &raw, Severity::Critical);
-        f.secret = raw.clone();
-        f.content = Some("SECRET_BODY_DATA".into());
-        f.raw_content = Some("SECRET_BODY_DATA".into());
-
-        let mut app = app_with(dir.path(), vec![f]);
-        let masked_out = dir.path().join("masked.json");
-        app.show_unredacted = false;
-        app.export_filtered_json(&masked_out).unwrap();
-        let masked_txt = fs::read_to_string(&masked_out).unwrap();
-        assert!(!masked_txt.contains(&raw), "{masked_txt}");
-        assert!(!masked_txt.contains("SECRET_BODY_DATA"), "{masked_txt}");
-
-        let plain_out = dir.path().join("plain.json");
-        fs::write(&plain_out, "old").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&plain_out, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        app.show_unredacted = true;
-        app.export_filtered_json(&plain_out).unwrap();
-        let plain_txt = fs::read_to_string(&plain_out).unwrap();
-        assert!(plain_txt.contains(&raw));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&plain_out).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
-        }
-    }
-
-    #[test]
-    fn test_redact_refuses_mail_clears_undo_and_preserves_multiline_sibling() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
-        for ext in ["msg.eml", "box.mbox", "item.emlx"] {
-            fs::write(dir.path().join(ext), format!("tok={raw}\n")).unwrap();
-            let f = finding(ext, 1, &raw, Severity::High);
-            let mut app = app_with(dir.path(), vec![f.clone()]);
-            assert!(app.redact_selected_in_place().is_err(), "{ext}");
-            key(&mut app, KeyCode::Char('r'));
-            assert_ne!(app.mode, InputMode::ConfirmRedact, "{ext}");
-            assert!(remediation_hint(&app, &f).contains("email file"), "{ext}");
-        }
-
-        let seed = "legal winner thank year wave sausage worth useful legal winner thank yellow";
-        let body = format!(
-            "tok={raw} legal winner thank year\nwave sausage worth useful\nlegal winner thank yellow\n"
-        );
-        fs::write(dir.path().join("mix.txt"), &body).unwrap();
-        let f_tok = finding("mix.txt", 1, &raw, Severity::Critical);
-        let mut f_seed = finding("mix.txt", 1, seed, Severity::Critical);
-        f_seed.rule_id = "crypto-seed-phrase".into();
-        f_seed.fingerprint = "fedcba9876543210".into();
-
-        let mut app = app_with(dir.path(), vec![f_tok, f_seed]);
-        key(&mut app, KeyCode::Char('j'));
-        key(&mut app, KeyCode::Char('i'));
-        key(&mut app, KeyCode::Char('i'));
-        assert!(!app.undo_stack.is_empty());
-        key(&mut app, KeyCode::Char('k'));
-        app.redact_selected_in_place().unwrap();
-        assert!(app.undo_stack.is_empty(), "undo stack must be cleared after disk edit");
-        assert_eq!(app.statuses[0], TriageStatus::Cleaned);
-        assert_eq!(app.statuses[1], TriageStatus::Open, "multiline seed phrase is still on disk");
-    }
-
-    #[test]
-    fn test_unignore_removes_legacy_fingerprint_alias_on_save() {
-        let dir = tempfile::tempdir().unwrap();
-        let baseline_path = dir.path().join("keyhound-baseline.json");
-        let new_fp = "aaaa1111bbbb2222".to_string();
-        let legacy_fp = "legacy0000111122".to_string();
-        let mut f = finding("a.env", 1, concat!("ghp_", "1234567890abcdef1234567890abcdef1234"), Severity::High);
-        f.fingerprint = new_fp.clone();
-
-        Baseline {
-            fingerprints: [new_fp.clone(), legacy_fp.clone()].into_iter().collect(),
-        }
-        .save_to_path(&baseline_path)
-        .unwrap();
-
-        let mut aliases = HashMap::new();
-        aliases.insert(new_fp.clone(), vec![legacy_fp.clone()]);
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![f],
-            },
-            dir.path().to_path_buf(),
-        )
-        .with_baseline(
-            Some(baseline_path.clone()),
-            [new_fp.clone(), legacy_fp.clone()].into_iter().collect(),
-        )
-        .with_fingerprint_aliases(aliases);
-
-        assert_eq!(app.statuses[0], TriageStatus::Ignored);
-        app.toggle_ignore_selected();
-        assert_eq!(app.statuses[0], TriageStatus::Open);
-        app.save_baseline(&baseline_path).unwrap();
-        let saved = Baseline::load_or_default(&baseline_path).unwrap();
-        assert!(!saved.fingerprints.contains(&new_fp));
-        assert!(!saved.fingerprints.contains(&legacy_fp));
-    }
-
-    #[test]
-    fn test_unsaved_baseline_guards_menu_scans_and_restores_return_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(
-            dir.path(),
-            vec![finding("a.env", 1, concat!("ghp_", "1234567890abcdef1234567890abcdef1234"), Severity::High)],
-        );
-        app.toggle_ignore_selected();
-        assert!(app.unsaved_baseline);
-        key(&mut app, KeyCode::Char('m'));
-        assert_eq!(app.mode, InputMode::Menu);
-
-        let act = key(&mut app, KeyCode::Enter);
-        assert_eq!(act, KeyAction::Continue);
-        assert_eq!(app.mode, InputMode::ConfirmQuit);
-        assert!(app.pending_scan.is_some());
-        let screen = render(&mut app, 90, 24);
-        assert!(screen.contains("save & scan") && screen.contains("discard & scan"), "{screen}");
-
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(app.mode, InputMode::Menu);
-        assert!(app.pending_scan.is_none());
-
-        key(&mut app, KeyCode::Enter);
-        let act = key(&mut app, KeyCode::Char('q'));
-        assert!(matches!(act, KeyAction::StartScan(_)));
-        assert_eq!(app.mode, InputMode::Menu);
-    }
-
-    #[test]
-    fn test_load_scan_outcome_preserves_include_ignored_toggle() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(dir.path(), vec![]);
-        app.menu_req.include_ignored = false;
-        let outcome = MenuScanOutcome {
-            report: ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![],
-            },
-            root_path: dir.path().to_path_buf(),
-            baseline_path: dir.path().join(DEFAULT_BASELINE_FILE),
-            accepted: HashSet::new(),
-            fingerprint_aliases: HashMap::new(),
-            hidden_values: HashMap::new(),
-            hidden_sensitive_files: HashSet::new(),
-            staged: false,
-            rules: vec![],
-        };
-        let req = MenuScanRequest {
-            include_ignored: true,
-            ..MenuScanRequest::default()
-        };
-        app.load_scan_outcome(outcome, req);
-        assert!(!app.menu_req.include_ignored);
-    }
-
-    #[test]
-    fn test_redactions_for_includes_hidden_context_and_excludes_keywords() {
-        let dir = tempfile::tempdir().unwrap();
-        let secret = format!("{}{}", "ghp_", "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ");
-        let hidden = format!("{}{}", "ghp_", "8zA1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tU1vW");
-        let longer_kw = format!("prefix_{secret}_suffix");
-        fs::write(dir.path().join("a.env"), format!("x={longer_kw}\ny={hidden}\n")).unwrap();
-        let f_sec = finding("a.env", 1, &secret, Severity::Critical);
-        let mut f_kw = finding("a.env", 1, &longer_kw, Severity::Low);
-        f_kw.rule_id = "keyword-prefix".into();
-        f_kw.description = "Keyword match: 'prefix' (case-insensitive)".into();
-        f_kw.redacted_secret = longer_kw.clone();
-        f_kw.fingerprint = "1111222233334444".into();
-
-        let mut hidden_values = HashMap::new();
-        hidden_values.insert("a.env".to_string(), vec![(hidden.clone(), "ghp_****1vW".into())]);
-        let mut hidden_sensitive = HashSet::new();
-        hidden_sensitive.insert("key.pem".to_string());
-
-        let mut app = TuiApp::new(
-            ScanReport {
-                stats: ScanStats::default(),
-                findings: vec![f_sec, f_kw],
-            },
-            dir.path().to_path_buf(),
-        )
-        .with_hidden_context(hidden_values, hidden_sensitive);
-        app.show_unredacted = false;
-
-        let pairs = app.redactions_for("a.env");
-        assert!(!pairs.iter().any(|(r, _)| *r == longer_kw));
-        assert!(pairs.iter().any(|(r, _)| *r == secret));
-        assert!(pairs.iter().any(|(r, _)| *r == hidden));
-        let masked = hide_values(&format!("x={longer_kw}\ny={hidden}\n"), &pairs);
-        assert!(!masked.contains(&secret) && !masked.contains(&hidden), "{masked}");
-        assert!(app.has_sensitive_file_finding("key.pem"));
-    }
-
-    #[test]
-    fn test_editor_args_guards_leading_dash_and_splits_windows_command() {
-        let s = |v: Vec<std::ffi::OsString>| {
-            v.into_iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>()
-        };
-        assert_eq!(s(editor_args("vim", Path::new("-foo.env"), 7)), vec!["+7", "--", "-foo.env"]);
-        assert_eq!(s(editor_args("hx", Path::new("-foo.env"), 3)), vec!["--", "-foo.env:3"]);
-        assert_eq!(s(editor_args("vim", Path::new("foo.env"), 7)), vec!["+7", "foo.env"]);
-        assert_eq!(
-            split_windows_editor(r#""C:\Program Files\VS Code\Code.exe" --wait 'a b'"#),
-            vec![r"C:\Program Files\VS Code\Code.exe", "--wait", "a b"]
-        );
-    }
-}
+mod tests;

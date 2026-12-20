@@ -2,6 +2,8 @@
 
 # keyhound
 
+**v0.4.0**
+
 **Your repo remembers every key you ever pasted into it. Your machine remembers even more. `keyhound` finds all of it.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981?style=flat-square&labelColor=050505)](LICENSE)
@@ -105,6 +107,8 @@ keyhound scan ./dist -a -s high                       # release artifacts, high 
 keyhound scan ~/Mail -a --pii                         # mailboxes, decoded MIME parts & zip attachments
 ```
 
+Run `keyhound scan` bare on a terminal and it asks where to scan, with the shortcuts you'd expect from a shell: `.` for the current directory, `..` for the parent, `~` for home, `-` for the previous directory, or any file or directory path. An empty answer notes that nothing was entered and scans `.`; `q` quits. Piped runs (CI, scripts) skip the prompt and scan `.` as before.
+
 Then sweep git history—deleting a file never deletes the commit that leaked it:
 
 ```bash
@@ -123,7 +127,7 @@ Every git finding carries its commit SHA, author, date, and subject so you know 
 
 Run bare **`keyhound`** (or pass `-i` to any `scan` / `git` command) to enter the interactive terminal UI:
 
-- **Single-pane Launch Menu:** Choose working tree, high-value directories, git history, staged changes, custom target path (`t`), rules browser (`6`), or the styled **Help & Example Workflows** guide (`?` or `7`). Toggle `p` (PII), `a` (archives), `e` (email), `h` (ignored), and `u` (masked) right from the menu.
+- **Single-pane Launch Menu:** Choose working tree, high-value directories, git history, staged changes, custom target path (`t`), **Settings** (`6`), or the styled **Help & Example Workflows** guide (`?` or `7`). Scan toggles stay on the menu (`p` PII, `a` archives, `e` email, `h` ignored, `u` masked); Settings is for configuration such as the rules browser and target path. Press `m` from triage, view, settings, rules, unscanned, or help to return to the menu.
 - **High-Value Directories Picker (`2` or `d`):** Auto-detects sensitive locations on your machine (`~/.ssh`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/Downloads`, `~/Desktop`, `~/Documents`, Mail, shell histories, `/etc`). Press `Space` to multi-select (or `a` for all) and `Enter` to scan them all in parallel.
 - **Live Two-Pane Active Scan View:** The moment a scan starts, the left pane tracks your active targets and real-time `CRIT / HIGH / MED / LOW` totals while the **second pane** displays a live progress bar, throughput counters, active file path, and **live streaming results** as findings are discovered—then drops seamlessly into full triage.
 
@@ -142,6 +146,7 @@ Run bare **`keyhound`** (or pass `-i` to any `scan` / `git` command) to enter th
 | `r` | Redact inline value on disk (confirms first; works in full-screen view too) |
 | `v` | Open the file in `$VISUAL` / `$EDITOR` at the exact line |
 | `y` / `Y` | Copy `path:line` / displayed value to the system clipboard |
+| `C` | Send the selected file to the host: `KEYHOUND_HANDOFF_DIR` (or `~/Downloads/keyhound`) when mounted, else the terminal clipboard over SSH |
 | `U` | Inspect all unscanned files and why they were skipped |
 | `m` / `R` | Return to the launch menu / rescan while preserving triage state |
 | `s` / `e` | Save ignored fingerprints to baseline / export current view to `keyhound-report.json` |
@@ -190,6 +195,54 @@ keyhound hook uninstall               # cleanly remove
   with:
     sarif_file: keyhound.sarif
 ```
+
+---
+
+## Red-Team Collection: `exfil`
+
+After a host is compromised, the hard part is not finding one key: it is quickly
+deciding what is worth taking, avoiding duplicate collection, and keeping a defensible
+record of what left the machine. `keyhound exfil` stages those artifacts into a
+hash-manifested bundle:
+
+```bash
+# Stage credentials, browser stores and shell history, then package and split it
+keyhound exfil /home/operator -p creds,browser,history --archive --split 5M -o ./exfil
+
+# Include documents too, but keep the bundle under 500 MB
+keyhound exfil ~ -p all --max-total-size 500M -o ./exfil
+
+# Encrypt to a GPG recipient, split the ciphertext, and keep CSV/JSONL manifests
+keyhound exfil /home/operator -p creds --archive --gpg-recipient ops@example.com \
+  --split 5M --manifest-formats jsonl,csv
+
+# Resume an interrupted collection from its existing manifest
+keyhound exfil /home/operator --resume -o ./exfil
+
+# Preview without writing anything
+keyhound exfil / --profile system --dry-run
+```
+
+Profiles are path-aware (`creds`, `browser`, `cloud`, `dev`, `history`, `vpn`,
+`wallet`, `system`, `docs`, `all`) so a browser cookie database or a WireGuard
+config is collected even when no regex calls it a "secret". Every collected file is
+also scanned, and the manifest records the matched rule IDs and severity without
+storing the secret itself:
+
+- `manifest.json` — source path, bundle path, SHA-256, size, mode, mtime, profiles,
+  matched rules, and duplicate aliases. `--manifest-formats jsonl,csv` adds
+  line-oriented and spreadsheet renderings.
+- `files/<root>/<original path>` — a mode-`0600` copy, never a symlink.
+- `keyhound-exfil.tar.gz` (or `.gpg` / `.age` with `--gpg-recipient` /
+  `--age-recipient`) and numbered parts plus a hashed parts index when
+  `--archive` / `--split` are used. Encrypted archives are split as ciphertext,
+  and the plaintext archive is removed after successful encryption.
+- `--resume` continues from an existing `staging/manifest.json`, deduplicating by
+  content hash instead of starting over.
+
+`exfil` never opens a network connection, installs persistence, or modifies the
+source tree. Transport is left to the operator's infrastructure. Use it only on
+hosts you own or are explicitly authorized to assess.
 
 ---
 
@@ -266,6 +319,22 @@ To compile without installing globally:
 cargo build --release                                 # outputs ./target/release/keyhound
 ```
 
+### Update & Uninstall
+
+`keyhound` detects whether this copy came from Cargo, Homebrew, pacman, or a
+manual build, then uses the right command:
+
+```bash
+keyhound update --dry-run      # show what would run
+keyhound update --yes          # update without prompting
+keyhound uninstall --yes       # remove via the owning package manager
+```
+
+A manual copy has no update source to infer, so `update` asks you to rebuild from
+source (or pass `--method cargo`). `uninstall` removes a manual binary directly.
+Use `--method <cargo|homebrew|pacman|manual>` to override detection. The scanner
+itself still makes no network calls; only the explicit `update` command does.
+
 ---
 
 ## CLI Reference
@@ -274,8 +343,11 @@ cargo build --release                                 # outputs ./target/release
 | :--- | :--- |
 | `keyhound` | Launch the interactive TUI menu (default) |
 | `keyhound tui [PATHS...]` | Open the interactive TUI launch menu for one or more paths (use `scan -i` or `git -i` to jump straight into triage) |
-| `keyhound scan [PATHS...]` | Scan one or more files or directories in parallel |
+| `keyhound scan [PATHS...]` | Scan one or more files or directories in parallel (prompts for a target on a terminal when omitted) |
 | `keyhound git [PATH]` | Scan commit history (or staged index with `--staged`) |
+| `keyhound exfil [PATHS...]` | Stage high-value host files into a hash-manifested, optionally archived/split bundle |
+| `keyhound update [--dry-run] [--yes]` | Update via the detected package manager (`--method` overrides) |
+| `keyhound uninstall [--dry-run] [--yes]` | Uninstall via the detected package manager, or remove a manual binary |
 | `keyhound hook <install\|uninstall\|status>` | Manage the git pre-commit hook |
 | `keyhound rules` | List active built-in & custom detection rules (`--pii`, `--only-pii`, `-c`) |
 

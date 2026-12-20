@@ -47,7 +47,12 @@ fn render_grep<W: Write>(report: &ScanReport, writer: &mut W) -> Result<()> {
     let sha = |f: &crate::model::Finding| f.commit.as_ref().map(|c| c.sha.clone());
     let mut ordered: Vec<_> = report.findings.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.path.as_str(), a.line, a.column, sha(a)).cmp(&(b.path.as_str(), b.line, b.column, sha(b)))
+        (a.path.as_str(), a.line, a.column, sha(a)).cmp(&(
+            b.path.as_str(),
+            b.line,
+            b.column,
+            sha(b),
+        ))
     });
     let mut printed = std::collections::HashSet::new();
     for f in ordered {
@@ -148,7 +153,8 @@ pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// Like [`printable`] for text spanning several lines.
 pub fn printable_lines(s: &str) -> impl Iterator<Item = String> + '_ {
-    s.lines().map(|l| printable(&l.replace('\t', "    ")).into_owned())
+    s.lines()
+        .map(|l| printable(&l.replace('\t', "    ")).into_owned())
 }
 
 /// [`printable`] for a whole message, keeping its line breaks.
@@ -188,10 +194,18 @@ fn render_unscanned<W: Write>(report: &ScanReport, w: &mut W) -> Result<()> {
         format!("{} not scanned", un.len()).yellow()
     )?;
     for u in un.iter().take(UNSCANNED_SHOWN) {
-        writeln!(w, "  {}  {}", printable(&u.path), printable(&u.reason).dimmed())?;
+        writeln!(
+            w,
+            "  {}  {}",
+            printable(&u.path),
+            printable(&u.reason).dimmed()
+        )?;
     }
     if un.len() > UNSCANNED_SHOWN {
-        let more = format!("and {} more (listed in -f json)", un.len() - UNSCANNED_SHOWN);
+        let more = format!(
+            "and {} more (listed in -f json)",
+            un.len() - UNSCANNED_SHOWN
+        );
         writeln!(w, "  {}", more.dimmed())?;
     }
     Ok(())
@@ -234,7 +248,11 @@ fn render_pretty<W: Write>(report: &ScanReport, w: &mut W) -> Result<()> {
         let block = f.content.as_deref().unwrap_or_default();
         let preview = printable(&f.line_preview);
         if !block.contains(f.line_preview.as_str()) {
-            writeln!(w, "        {}", highlight_preview(&preview, &printable(&f.secret)))?;
+            writeln!(
+                w,
+                "        {}",
+                highlight_preview(&preview, &printable(&f.secret))
+            )?;
         }
         if !f.line_preview.contains(block) || f.line_preview == block {
             for line in printable_lines(block) {
@@ -255,7 +273,12 @@ fn render_pretty<W: Write>(report: &ScanReport, w: &mut W) -> Result<()> {
     }
 
     let mut counts = Vec::new();
-    for sev in [Severity::Critical, Severity::High, Severity::Medium, Severity::Low] {
+    for sev in [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+    ] {
         let n = report.findings.iter().filter(|f| f.severity == sev).count();
         if n > 0 {
             let label = match sev {

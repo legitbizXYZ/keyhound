@@ -98,8 +98,18 @@ fn unknown_keys(doc: &toml::Table) -> Vec<String> {
     const TOP: &[&str] = &["rules", "allowlist", "fingerprint_key"];
     const ALLOWLIST: &[&str] = &["paths", "secrets"];
     const RULE: &[&str] = &[
-        "id", "category", "description", "severity", "pattern", "secret_group", "min_entropy",
-        "is_generic", "min_char_classes", "validator", "scan_mode", "preview_match_only",
+        "id",
+        "category",
+        "description",
+        "severity",
+        "pattern",
+        "secret_group",
+        "min_entropy",
+        "is_generic",
+        "min_char_classes",
+        "validator",
+        "scan_mode",
+        "preview_match_only",
     ];
     let mut out = Vec::new();
     let mut check = |table: &toml::Table, known: &[&str], prefix: &str| {
@@ -111,7 +121,13 @@ fn unknown_keys(doc: &toml::Table) -> Vec<String> {
     if let Some(t) = doc.get("allowlist").and_then(|v| v.as_table()) {
         check(t, ALLOWLIST, "allowlist.");
     }
-    for (i, rule) in doc.get("rules").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
+    for (i, rule) in doc
+        .get("rules")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if let Some(t) = rule.as_table() {
             check(t, RULE, &format!("rules.{i}."));
         }
@@ -628,24 +644,24 @@ pub fn builtin_secret_rules() -> Vec<RuleSpec> {
         RuleSpec {
             preview_match_only: true,
             ..secret_rule_wb(
-            "password-export-csv",
-            "Plaintext Password Export (browser/manager CSV with credential columns)",
-            Severity::Critical,
-            r#"(?i)(?:\b(name,url,username,password(?:,[A-Za-z_]+)*)\b|(?:^|\s)((?:"?[a-z_]+"?,){0,8}"?(?:login_uri|uri|url|title|website)"?,"?(?:login_)?username"?,"?(?:login_)?password"?(?:,"?[a-z_]+"?)*))"#,
-            None,
-            None,
-        )
+                "password-export-csv",
+                "Plaintext Password Export (browser/manager CSV with credential columns)",
+                Severity::Critical,
+                r#"(?i)(?:\b(name,url,username,password(?:,[A-Za-z_]+)*)\b|(?:^|\s)((?:"?[a-z_]+"?,){0,8}"?(?:login_uri|uri|url|title|website)"?,"?(?:login_)?username"?,"?(?:login_)?password"?(?:,"?[a-z_]+"?)*))"#,
+                None,
+                None,
+            )
         },
         RuleSpec {
             preview_match_only: true,
             ..secret_rule_wb(
-            "password-export-json",
-            "Plaintext Password Export (password-manager JSON with login credentials)",
-            Severity::Critical,
-            r#"("items"\s*:\s*\[)"#,
-            None,
-            None,
-        )
+                "password-export-json",
+                "Plaintext Password Export (password-manager JSON with login credentials)",
+                Severity::Critical,
+                r#"("items"\s*:\s*\[)"#,
+                None,
+                None,
+            )
         },
         // --- Wallet files (flag the file; preview limited to the signature) ---
         // Web3 Secret Storage v3: a "crypto" object holding a hex "ciphertext" and a "kdf",
@@ -1169,7 +1185,11 @@ pub fn keyword_rules(keywords: &[String]) -> Vec<RuleSpec> {
         }
         let mut slug = String::new();
         for c in term.chars() {
-            let c = if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' };
+            let c = if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            };
             if c != '-' || !slug.ends_with('-') {
                 slug.push(c);
             }
@@ -1356,20 +1376,36 @@ mod tests {
     fn test_token_ending_in_dash_is_detected() {
         let engine = RuleEngine::build(false, vec![]).unwrap();
         let key = format!("{}{}", "AIza", "Sy9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2m-");
-        assert_eq!(ids_for(&engine, &format!("k = \"{key}\"")), vec!["gcp-api-key"]);
+        assert_eq!(
+            ids_for(&engine, &format!("k = \"{key}\"")),
+            vec!["gcp-api-key"]
+        );
     }
 
     #[test]
     fn test_anthropic_key_not_double_reported_as_openai() {
         let engine = RuleEngine::build(false, vec![]).unwrap();
-        let key = format!("{}{}", "sk-ant-api03-", "Zx9Kp2Lm7Qr4Tv8Wz1Bn5Cd3Fg6Hj0Kl2Mn4Pq".repeat(3)); // gitleaks:allow (test fixture)
-        assert_eq!(ids_for(&engine, &format!("K={key}")), vec!["anthropic-api-key"]);
+        let key = format!(
+            "{}{}",
+            "sk-ant-api03-",
+            "Zx9Kp2Lm7Qr4Tv8Wz1Bn5Cd3Fg6Hj0Kl2Mn4Pq".repeat(3)
+        ); // gitleaks:allow (test fixture)
+        assert_eq!(
+            ids_for(&engine, &format!("K={key}")),
+            vec!["anthropic-api-key"]
+        );
     }
 
     #[test]
     fn test_ascii_word_boundaries() {
-        assert_eq!(ascii_word_boundaries(r"\b(a\\b)\b"), r"(?-u:\b)(a\\b)(?-u:\b)");
-        assert_eq!(ascii_word_boundaries(r"\B\+[0-9]+\b"), r"(?-u:\B)\+[0-9]+(?-u:\b)");
+        assert_eq!(
+            ascii_word_boundaries(r"\b(a\\b)\b"),
+            r"(?-u:\b)(a\\b)(?-u:\b)"
+        );
+        assert_eq!(
+            ascii_word_boundaries(r"\B\+[0-9]+\b"),
+            r"(?-u:\B)\+[0-9]+(?-u:\b)"
+        );
         assert_eq!(ascii_word_boundaries(r"[\b]\b"), r"[\b](?-u:\b)");
         assert_eq!(ascii_word_boundaries(r"\d+\s"), r"\d+\s");
     }
@@ -1391,16 +1427,25 @@ mod tests {
             "https://hooks.slack.com/services/{}/{}/{}",
             "T9X7K2M4P", "B8Q1R3T5V", "9xK2mP7qR4tV8wZ1bN5cD3fG"
         );
-        assert_eq!(ids_for(&engine, &format!("HOOK={slack}")), vec!["slack-webhook"]);
+        assert_eq!(
+            ids_for(&engine, &format!("HOOK={slack}")),
+            vec!["slack-webhook"]
+        );
 
         let discord = format!(
             "https://discord.com/api/webhooks/981726354918273645/{}",
             "9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ7rS9tU1vW3xY5zA8bC0dE2fG"
         );
-        assert_eq!(ids_for(&engine, &format!("HOOK={discord}")), vec!["discord-webhook"]);
+        assert_eq!(
+            ids_for(&engine, &format!("HOOK={discord}")),
+            vec!["discord-webhook"]
+        );
 
         // Placeholder webhooks must still be suppressed
-        let fake_slack = concat!("https://hooks.slack.com/", "services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX");
+        let fake_slack = concat!(
+            "https://hooks.slack.com/",
+            "services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
+        );
         assert!(ids_for(&engine, fake_slack).is_empty());
         let fake_discord = format!(
             "https://discord.com/api/webhooks/123456789012345678/{}",
@@ -1410,10 +1455,16 @@ mod tests {
 
         // Provider tokens ending in `-`
         let fly = format!("{}9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ7rS9tU-", "fo1_");
-        assert_eq!(ids_for(&engine, &format!("FLY=\"{fly}\"")), vec!["flyio-access-token"]);
+        assert_eq!(
+            ids_for(&engine, &format!("FLY=\"{fly}\"")),
+            vec!["flyio-access-token"]
+        );
 
         let figma = format!("{}9xK2mP7qR4tV8wZ1bN5cD3fG6hJ0kL2mN4pQ7rS-", "figd_");
-        assert_eq!(ids_for(&engine, &format!("FIG=\"{figma}\"")), vec!["figma-pat"]);
+        assert_eq!(
+            ids_for(&engine, &format!("FIG=\"{figma}\"")),
+            vec!["figma-pat"]
+        );
 
         // 4-6-5 formatted Amex card
         assert_eq!(
@@ -1432,10 +1483,7 @@ mod tests {
             ids_for(&engine, "call +1 (415) 890-4321 now"),
             vec!["phone-number"]
         );
-        assert_eq!(
-            ids_for(&engine, "+1-415-890-4321"),
-            vec!["phone-number"]
-        );
+        assert_eq!(ids_for(&engine, "+1-415-890-4321"), vec!["phone-number"]);
 
         // `#` label in routing and passport, plus no prose/placeholder FP on passport
         assert_eq!(
@@ -1513,7 +1561,10 @@ mod tests {
 
         // ODBC / ADO.NET / JDBC semicolon connection string
         assert_eq!(
-            ids_for(&engine, "Server=db.prod.local;Database=app;Uid=sa;Pwd=Str0ng!Pass;"),
+            ids_for(
+                &engine,
+                "Server=db.prod.local;Database=app;Uid=sa;Pwd=Str0ng!Pass;"
+            ),
             vec!["connection-string-password"]
         );
 
@@ -1547,7 +1598,10 @@ mod tests {
             vec!["xml-config-password"]
         );
         assert_eq!(
-            ids_for(&engine, r#"<user username="admin" password="Tomcat99!" roles="manager"/>"#),
+            ids_for(
+                &engine,
+                r#"<user username="admin" password="Tomcat99!" roles="manager"/>"#
+            ),
             vec!["xml-config-password"]
         );
         // HTML form inputs must NOT false-positive
@@ -1696,7 +1750,11 @@ mod tests {
             "mail-pass: tr0ub4dor",
             "DB_PWD=Autumn2023",
         ] {
-            assert_eq!(ids_for(&engine, line), vec!["loose-password-assignment"], "{line}");
+            assert_eq!(
+                ids_for(&engine, line),
+                vec!["loose-password-assignment"],
+                "{line}"
+            );
         }
     }
 
@@ -1720,7 +1778,10 @@ mod tests {
             without_keywords(r#"<user username="admin" password="Tomcat99!" roles="x"/>"#),
             vec!["xml-config-password"]
         );
-        assert_eq!(without_keywords("password = summer2024"), vec!["loose-password-assignment"]);
+        assert_eq!(
+            without_keywords("password = summer2024"),
+            vec!["loose-password-assignment"]
+        );
     }
 
     #[test]
@@ -1732,8 +1793,17 @@ mod tests {
         crate::scanner::scan_line(line, 1, "t", None, &engine, &cfg, &mut out);
         assert!(!out.is_empty());
         for f in &out {
-            assert!(f.line_preview.contains("DB_PASSWORD="), "{}: {}", f.rule_id, f.line_preview);
-            assert!(!f.line_preview.contains("MyPassword!2024xyz#Q7"), "{}", f.line_preview);
+            assert!(
+                f.line_preview.contains("DB_PASSWORD="),
+                "{}: {}",
+                f.rule_id,
+                f.line_preview
+            );
+            assert!(
+                !f.line_preview.contains("MyPassword!2024xyz#Q7"),
+                "{}",
+                f.line_preview
+            );
         }
     }
 }

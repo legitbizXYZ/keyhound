@@ -132,8 +132,7 @@ const DIFF_ARGS: [&str; 8] = [
 ];
 /// Header line, then the message with every line indented by one space, so nothing in
 /// it can be mistaken for a header or a diff.
-const LOG_FORMAT: &str =
-    "--format=KEYHOUND_COMMIT%x1f%H%x1f%an%x1f%aI%x1f%s%n%w(0,1,1)%B";
+const LOG_FORMAT: &str = "--format=KEYHOUND_COMMIT%x1f%H%x1f%an%x1f%aI%x1f%s%n%w(0,1,1)%B";
 
 /// Below this many commits a single `git log` process is used; above it commits
 /// are distributed across parallel `git diff-tree` workers.
@@ -301,7 +300,9 @@ fn list_commits(repo: &Repo, opts: &GitScanOptions) -> Result<Vec<String>> {
 /// containing `path`, or `None` if `path` is not inside a git work tree.
 pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
     let dir = if path.is_file() {
-        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
     } else {
         path
     };
@@ -335,7 +336,13 @@ pub(crate) fn tracked_but_ignored(dir: &Path) -> Vec<PathBuf> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+        ])
         .stdin(Stdio::null())
         .output();
     let Ok(out) = out else { return Vec::new() };
@@ -495,13 +502,30 @@ impl PendingLines {
         out: &mut Vec<Finding>,
     ) {
         let mut found = Vec::new();
-        scan_buffer(&self.text, Some(&self.line_numbers), path, commit, engine, cfg, &mut found);
-        let keep_from = if more_follows { self.tail_start() } else { self.line_numbers.len() };
+        scan_buffer(
+            &self.text,
+            Some(&self.line_numbers),
+            path,
+            commit,
+            engine,
+            cfg,
+            &mut found,
+        );
+        let keep_from = if more_follows {
+            self.tail_start()
+        } else {
+            self.line_numbers.len()
+        };
         match self.line_numbers.get(keep_from) {
             Some(&first_kept) => {
                 found.retain(|f| f.line < first_kept);
                 let cut = self.text.len()
-                    - self.text.split_inclusive('\n').skip(keep_from).map(str::len).sum::<usize>();
+                    - self
+                        .text
+                        .split_inclusive('\n')
+                        .skip(keep_from)
+                        .map(str::len)
+                        .sum::<usize>();
                 self.text.drain(..cut);
                 self.line_numbers.drain(..keep_from);
             }
@@ -551,7 +575,10 @@ fn read_diff_line_capped<R: BufRead>(
     let mut scratch = Vec::new();
     loop {
         scratch.clear();
-        let n = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut scratch)? as u64;
+        let n = reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_until(b'\n', &mut scratch)? as u64;
         total += n;
         if n == 0 || scratch.last() == Some(&b'\n') {
             return Ok((total, true));
@@ -645,7 +672,10 @@ fn scan_diff_stream<R: Read>(
         if !in_file_header {
             let added = if in_combined {
                 let b = line.as_bytes();
-                if b.len() >= 2 && matches!(b[0], b'+' | b' ' | b'-') && matches!(b[1], b'+' | b' ' | b'-') {
+                if b.len() >= 2
+                    && matches!(b[0], b'+' | b' ' | b'-')
+                    && matches!(b[1], b'+' | b' ' | b'-')
+                {
                     if b[0] == b'-' || b[1] == b'-' {
                         continue;
                     } else if b[0] == b'+' || b[1] == b'+' {
@@ -690,14 +720,23 @@ fn scan_diff_stream<R: Read>(
                 sha,
                 author,
                 date,
-                subject: if cfg.redact { &safe_subject } else { &raw_subject }.clone(),
+                subject: if cfg.redact {
+                    &safe_subject
+                } else {
+                    &raw_subject
+                }
+                .clone(),
                 raw_subject,
                 safe_subject,
             });
             res.commits += 1;
             if let Some(p) = &cfg.progress {
                 p.commits_scanned.fetch_add(1, Ordering::Relaxed);
-                p.set_current(current_commit.as_ref().map_or("", |c| &c.sha[..c.sha.len().min(10)]));
+                p.set_current(
+                    current_commit
+                        .as_ref()
+                        .map_or("", |c| &c.sha[..c.sha.len().min(10)]),
+                );
             }
             on_commit();
             current_file = COMMIT_MESSAGE.to_string();
@@ -891,7 +930,10 @@ fn scan_binary_files(
         let mut buf = Vec::new();
         for (file, extras) in selected.iter().zip(&selected_extras) {
             if cfg.progress.as_ref().is_some_and(|p| p.is_cancelled()) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "scan cancelled"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "scan cancelled",
+                ));
             }
             let mut header = String::new();
             if reader.read_line(&mut header)? == 0 {
@@ -900,7 +942,11 @@ fn scan_binary_files(
                     "git cat-file exited early",
                 ));
             }
-            let size = header.trim().rsplit(' ').next().and_then(|s| s.parse::<u64>().ok());
+            let size = header
+                .trim()
+                .rsplit(' ')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
             let Some(size) = size else {
                 res.skipped += 1;
                 continue;
@@ -968,7 +1014,10 @@ fn cat_file(
         .spawn()
         .context("failed to spawn `git`; ensure git is installed and on PATH")?;
     let mut stdin = child.stdin.take().context("failed to capture git stdin")?;
-    let stdout = child.stdout.take().context("failed to capture git stdout")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("failed to capture git stdout")?;
     let result = std::thread::scope(|scope| {
         // Separate thread: git blocks writing output while we would block writing ids.
         scope.spawn(move || {
@@ -985,9 +1034,7 @@ fn cat_file(
     if result.is_err() {
         let _ = child.kill();
     }
-    let status = child
-        .wait()
-        .context("failed to wait for `git cat-file`")?;
+    let status = child.wait().context("failed to wait for `git cat-file`")?;
     result.context("failed to read objects from git")?;
     if !status.success() {
         bail!("git cat-file failed (exit {status})");
@@ -1031,7 +1078,6 @@ fn sniff_blob(repo: &Repo, oid: &str) -> BlobKind {
     }
 }
 
-
 /// Runs a single git process and scans its stdout.
 fn run_and_scan(
     mut cmd: Command,
@@ -1049,14 +1095,20 @@ fn run_and_scan(
 
     // Drain stderr on its own thread so a chatty git can't fill the pipe and
     // deadlock against our stdout reader.
-    let mut stderr_pipe = child.stderr.take().context("failed to capture git stderr")?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .context("failed to capture git stderr")?;
     let stderr_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr_pipe.read_to_end(&mut buf);
         buf
     });
 
-    let stdout = child.stdout.take().context("failed to capture git stdout")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("failed to capture git stdout")?;
     let result = scan_diff_stream(stdout, staged, engine, cfg, &mut || {});
     if result.is_err() {
         let _ = child.kill();
@@ -1098,8 +1150,14 @@ fn run_worker(
         .spawn()
         .context("failed to spawn `git`; ensure git is installed and on PATH")?;
     let mut stdin = child.stdin.take().context("failed to capture git stdin")?;
-    let stdout = child.stdout.take().context("failed to capture git stdout")?;
-    let mut stderr_pipe = child.stderr.take().context("failed to capture git stderr")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("failed to capture git stdout")?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .context("failed to capture git stderr")?;
 
     let (ack_tx, ack_rx) = mpsc::channel::<()>();
     let (result, stderr) = std::thread::scope(|scope| {
@@ -1122,7 +1180,10 @@ fn run_worker(
                 }
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(line) = commits.get(i) else { break };
-                if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
+                if writeln!(stdin, "{line}")
+                    .and_then(|_| stdin.flush())
+                    .is_err()
+                {
                     break;
                 }
                 in_flight += 1;
@@ -1175,7 +1236,12 @@ pub fn scan_git(
 
     let mut commit_order: Vec<String> = Vec::new();
     let results: Vec<StreamResult> = if opts.staged {
-        vec![run_and_scan(build_git_command(&repo, opts), true, engine, cfg)?]
+        vec![run_and_scan(
+            build_git_command(&repo, opts),
+            true,
+            engine,
+            cfg,
+        )?]
     } else if opts.rev.is_none() && !opts.all_refs && !repo.has_head() {
         Vec::new() // no commits yet
     } else {
@@ -1189,22 +1255,22 @@ pub fn scan_git(
             .collect();
         if threads > 1 && commits.len() >= PARALLEL_COMMIT_THRESHOLD {
             let next = AtomicUsize::new(0);
-            let worker_results: Vec<Result<StreamResult>> =
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (0..threads.min(commits.len()))
-                        .map(|_| {
-                            scope.spawn(|| run_worker(&repo, &commits, &next, engine, cfg))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("git worker panicked"))
-                        .collect()
-                });
+            let worker_results: Vec<Result<StreamResult>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads.min(commits.len()))
+                    .map(|_| scope.spawn(|| run_worker(&repo, &commits, &next, engine, cfg)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("git worker panicked"))
+                    .collect()
+            });
             // Workers interleave commits, so restore global oldest-first order
             // (stable, keeping file/line order within a commit) before dedup.
-            let order: HashMap<&str, usize> =
-                commit_order.iter().enumerate().map(|(i, sha)| (sha.as_str(), i)).collect();
+            let order: HashMap<&str, usize> = commit_order
+                .iter()
+                .enumerate()
+                .map(|(i, sha)| (sha.as_str(), i))
+                .collect();
             let mut merged = StreamResult::default();
             for r in worker_results {
                 let r = r?;
@@ -1229,7 +1295,12 @@ pub fn scan_git(
             });
             vec![merged]
         } else {
-            vec![run_and_scan(build_git_command(&repo, opts), false, engine, cfg)?]
+            vec![run_and_scan(
+                build_git_command(&repo, opts),
+                false,
+                engine,
+                cfg,
+            )?]
         }
     };
 
@@ -1261,8 +1332,11 @@ pub fn scan_git(
     if !binary.findings.is_empty() {
         // Merge by commit, oldest first (stable: order within a commit is kept).
         hits.extend(binary.findings);
-        let order: HashMap<&str, usize> =
-            commit_order.iter().enumerate().map(|(i, sha)| (sha.as_str(), i)).collect();
+        let order: HashMap<&str, usize> = commit_order
+            .iter()
+            .enumerate()
+            .map(|(i, sha)| (sha.as_str(), i))
+            .collect();
         hits.sort_by_key(|f| {
             f.commit
                 .as_ref()
@@ -1314,7 +1388,10 @@ mod tests {
             ("a/x b/x", Some("x")),
             ("a/with and space b/with and space", Some("with and space")),
             ("a/a b/b b/a b/b", Some("a b/b")),
-            (r#""a/caf\303\251.bin" "b/caf\303\251.bin""#, Some("café.bin")),
+            (
+                r#""a/caf\303\251.bin" "b/caf\303\251.bin""#,
+                Some("café.bin"),
+            ),
             ("a/x b/y", None),
             ("", None),
             ("é", None),
@@ -1333,13 +1410,19 @@ mod tests {
 
     #[test]
     fn test_parse_new_file_header() {
-        assert_eq!(parse_new_file_header("b/src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(
+            parse_new_file_header("b/src/a.rs").as_deref(),
+            Some("src/a.rs")
+        );
         assert_eq!(parse_new_file_header("/dev/null"), None);
         assert_eq!(
             parse_new_file_header(r#""b/my cfg \303\251 \"q\".env""#).as_deref(),
             Some("my cfg \u{e9} \"q\".env")
         );
-        assert_eq!(parse_new_file_header("b/with space.env\t").as_deref(), Some("with space.env"));
+        assert_eq!(
+            parse_new_file_header("b/with space.env\t").as_deref(),
+            Some("with space.env")
+        );
     }
 
     #[test]
@@ -1360,8 +1443,8 @@ mod tests {
         let engine = RuleEngine::build(false, vec![]).unwrap();
         let cfg = ScanConfig::default();
         let mut commits = 0usize;
-        let res = scan_diff_stream(diff.as_bytes(), true, &engine, &cfg, &mut || commits += 1)
-            .unwrap();
+        let res =
+            scan_diff_stream(diff.as_bytes(), true, &engine, &cfg, &mut || commits += 1).unwrap();
         assert_eq!(res.findings.len(), 2, "{:?}", res.findings);
         assert_eq!(res.findings[0].path, "secrets.env");
         assert_eq!(res.findings[0].line, 11);

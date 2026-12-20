@@ -220,7 +220,8 @@ impl ScanProgress {
         if found.is_empty() {
             return;
         }
-        self.findings.fetch_add(found.len(), std::sync::atomic::Ordering::Relaxed);
+        self.findings
+            .fetch_add(found.len(), std::sync::atomic::Ordering::Relaxed);
         let (mut crit, mut high, mut med, mut low) = (0usize, 0usize, 0usize, 0usize);
         for f in found {
             match f.severity {
@@ -231,16 +232,20 @@ impl ScanProgress {
             }
         }
         if crit > 0 {
-            self.critical.fetch_add(crit, std::sync::atomic::Ordering::Relaxed);
+            self.critical
+                .fetch_add(crit, std::sync::atomic::Ordering::Relaxed);
         }
         if high > 0 {
-            self.high.fetch_add(high, std::sync::atomic::Ordering::Relaxed);
+            self.high
+                .fetch_add(high, std::sync::atomic::Ordering::Relaxed);
         }
         if med > 0 {
-            self.medium.fetch_add(med, std::sync::atomic::Ordering::Relaxed);
+            self.medium
+                .fetch_add(med, std::sync::atomic::Ordering::Relaxed);
         }
         if low > 0 {
-            self.low.fetch_add(low, std::sync::atomic::Ordering::Relaxed);
+            self.low
+                .fetch_add(low, std::sync::atomic::Ordering::Relaxed);
         }
         if let Ok(mut recent) = self.recent_findings.lock() {
             for f in found {
@@ -296,12 +301,17 @@ impl Baseline {
         }
         let mut fingerprints = HashSet::new();
         for fp in listed.into_iter().flatten() {
-            let fp = fp.as_str().context("baseline fingerprints must be strings")?;
+            let fp = fp
+                .as_str()
+                .context("baseline fingerprints must be strings")?;
             fingerprints.insert(fp.to_string());
         }
         for finding in found.into_iter().flatten() {
             let fp = finding.get("fingerprint").and_then(|v| v.as_str());
-            fingerprints.insert(fp.context("report finding without a fingerprint")?.to_string());
+            fingerprints.insert(
+                fp.context("report finding without a fingerprint")?
+                    .to_string(),
+            );
         }
         Ok(Self { fingerprints })
     }
@@ -312,7 +322,8 @@ impl Baseline {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => {
-                return Err(e).with_context(|| format!("failed to read baseline {}", path.display()))
+                return Err(e)
+                    .with_context(|| format!("failed to read baseline {}", path.display()))
             }
         };
         Self::from_report_json(&raw)
@@ -333,7 +344,10 @@ impl Baseline {
         let mut doc = match std::fs::read_to_string(path) {
             Ok(raw) => {
                 Self::from_report_json(&raw).with_context(|| {
-                    format!("refusing to overwrite {}: not a valid baseline", path.display())
+                    format!(
+                        "refusing to overwrite {}: not a valid baseline",
+                        path.display()
+                    )
                 })?;
                 serde_json::from_str(without_bom(&raw))?
             }
@@ -344,7 +358,10 @@ impl Baseline {
         let mut new_findings_len = None;
         if let Some(findings) = doc.get_mut("findings").and_then(|v| v.as_array_mut()) {
             findings.retain(|f| {
-                let fp = f.get("fingerprint").and_then(|v| v.as_str()).unwrap_or_default();
+                let fp = f
+                    .get("fingerprint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
                 let keep = self.fingerprints.contains(fp);
                 rest.remove(fp);
                 keep
@@ -436,10 +453,7 @@ fn write_file_atomic_inner(path: &Path, data: &[u8], private: bool) -> anyhow::R
     }
     let name = &raw_name[..name_end];
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".{name}.keyhound-{}-{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp = dir.join(format!(".{name}.keyhound-{}-{seq}.tmp", std::process::id()));
     let result = (|| -> anyhow::Result<()> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -535,7 +549,10 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         ipad[i] ^= k[i];
         opad[i] ^= k[i];
     }
-    let inner = Sha256::new().chain_update(ipad).chain_update(msg).finalize();
+    let inner = Sha256::new()
+        .chain_update(ipad)
+        .chain_update(msg)
+        .finalize();
     Sha256::new()
         .chain_update(opad)
         .chain_update(inner)
@@ -636,12 +653,43 @@ mod tests {
 
     #[test]
     fn test_pii_fingerprint_does_not_hash_raw_value_unkeyed() {
-        let a = compute_finding_fingerprint("us-ssn", "p", "412-89-3421", "****3421", RuleCategory::Pii, None);
-        let b = compute_finding_fingerprint("us-ssn", "p", "512-11-3421", "****3421", RuleCategory::Pii, None);
-        assert_eq!(a, b, "unkeyed PII fingerprint must depend only on redacted form");
+        let a = compute_finding_fingerprint(
+            "us-ssn",
+            "p",
+            "412-89-3421",
+            "****3421",
+            RuleCategory::Pii,
+            None,
+        );
+        let b = compute_finding_fingerprint(
+            "us-ssn",
+            "p",
+            "512-11-3421",
+            "****3421",
+            RuleCategory::Pii,
+            None,
+        );
+        assert_eq!(
+            a, b,
+            "unkeyed PII fingerprint must depend only on redacted form"
+        );
         assert_ne!(a, compute_fingerprint("us-ssn", "p", "412-89-3421"));
-        let k1 = compute_finding_fingerprint("us-ssn", "p", "412-89-3421", "****3421", RuleCategory::Pii, Some(b"k"));
-        let k2 = compute_finding_fingerprint("us-ssn", "p", "512-11-3421", "****3421", RuleCategory::Pii, Some(b"k"));
+        let k1 = compute_finding_fingerprint(
+            "us-ssn",
+            "p",
+            "412-89-3421",
+            "****3421",
+            RuleCategory::Pii,
+            Some(b"k"),
+        );
+        let k2 = compute_finding_fingerprint(
+            "us-ssn",
+            "p",
+            "512-11-3421",
+            "****3421",
+            RuleCategory::Pii,
+            Some(b"k"),
+        );
         assert_ne!(k1, k2);
     }
 

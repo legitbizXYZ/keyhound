@@ -235,7 +235,12 @@ mod tests {
 
     #[test]
     fn test_merge_redactions_covers_partial_overlaps() {
-        let m = merge_redactions(vec![r(8, 20, "B"), r(0, 10, "A"), r(30, 30, "empty"), r(40, 42, "C")]);
+        let m = merge_redactions(vec![
+            r(8, 20, "B"),
+            r(0, 10, "A"),
+            r(30, 30, "empty"),
+            r(40, 42, "C"),
+        ]);
         let got: Vec<_> = m.iter().map(|x| (x.start, x.end, x.with)).collect();
         assert_eq!(got, [(0, 20, "B"), (40, 42, "C")]);
     }
@@ -245,7 +250,10 @@ mod tests {
         let text = "a=SECRETONE b=SECRETTWO # was SECRETONE";
         let values = [("SECRETONE", "S1**"), ("SECRETTWO", "S2**")];
         let spans = merge_redactions(find_copies(text, &values));
-        assert_eq!(show(text, (14, 23), &spans, 99), "a=S1** b=[S2**] # was S1**");
+        assert_eq!(
+            show(text, (14, 23), &spans, 99),
+            "a=S1** b=[S2**] # was S1**"
+        );
         assert_eq!(show(text, (14, 23), &spans, 4), "<S1** b=[S2**] # w>");
         assert_eq!(show(text, (14, 23), &[], 3), "< b=[SECRETTWO] # >");
     }
@@ -257,7 +265,10 @@ mod tests {
         let line = (text.find('ü').unwrap(), text.find("\ny").unwrap());
         for max in 0..6 {
             let x = render_around(text, line, (s, s + 6), &[], max);
-            assert_eq!((x.left.as_str(), x.right.as_str()), if max == 0 { ("", "") } else { ("ü", "ß") });
+            assert_eq!(
+                (x.left.as_str(), x.right.as_str()),
+                if max == 0 { ("", "") } else { ("ü", "ß") }
+            );
             for anchor in [(s, s + 6), (0, 2), (text.len() - 2, text.len())] {
                 for span in [vec![], vec![r(s, s + 6, "*")], vec![r(0, text.len(), "*")]] {
                     render_around(text, (0, text.len()), anchor, &span, max);
@@ -270,6 +281,9 @@ mod tests {
     #[test]
     fn test_collapse_whitespace() {
         assert_eq!(collapse_whitespace("a \n\t b\r\nc"), "a b c");
-        assert_eq!((head("héllo", 2), tail("héllo", 2), tail("x", 9)), ("hé", "lo", "x"));
+        assert_eq!(
+            (head("héllo", 2), tail("héllo", 2), tail("x", 9)),
+            ("hé", "lo", "x")
+        );
     }
 }
